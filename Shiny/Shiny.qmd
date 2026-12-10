@@ -1,0 +1,573 @@
+---
+title: "Shiny App"
+format: html
+editor: visual
+---
+
+```{r}
+library(shiny)
+library(bslib)
+library(dplyr)
+library(ggplot2)
+library(DT)
+library(readr)
+library(tidyr)
+library(GEOquery)
+library(limma)
+library(glmnet)
+library(tidyverse)
+library(sva)
+library(lme4)
+library(pROC)
+```
+
+```{r load-data, include=FALSE}
+# Load GEO data
+rux_study_ids <- c("GSE80342", "GSE58573")
+
+project_root <- if (dir.exists("Archive")) "." else
+                if (dir.exists(file.path("..", "Archive"))) ".." else "."
+
+candidate_cache_dirs <- c(
+  file.path(project_root, "rds_cache"),
+  file.path(project_root, "Archive", "OLD_EDA_Pipeline", "rds_cache"),
+  file.path(project_root, "DATA3888_Biomed22", "EDA_Pipeline", "rds_cache")
+)
+cache_dir <- candidate_cache_dirs[dir.exists(candidate_cache_dirs)][1]
+if (is.na(cache_dir)) {
+  cache_dir <- file.path(project_root, "rds_cache")
+  dir.create(cache_dir, showWarnings = FALSE)
+}
+
+load_gse_object <- function(dataset_id) {
+  rds_path <- file.path(cache_dir, paste0(dataset_id, ".rds"))
+  if (file.exists(rds_path)) readRDS(rds_path)
+  else {
+    gse_object <- getGEO(dataset_id, GSEMatrix = TRUE)[[1]]
+    saveRDS(gse_object, rds_path)
+    gse_object
+  }
+}
+
+gse_objects   <- set_names(lapply(rux_study_ids, load_gse_object), rux_study_ids)
+expr_objects  <- lapply(gse_objects, exprs)
+pheno_objects <- lapply(gse_objects, pData)
+
+# Harmonise metadata
+get_pheno_col <- function(pheno_data, col_name) {
+  if (col_name %in% colnames(pheno_data)) as.character(pheno_data[[col_name]])
+  else rep(NA_character_, nrow(pheno_data))
+}
+
+parse_gse58573_patient <- function(title) {
+  case_when(
+    str_detect(title, "Patient 1")         ~ "P1",
+    str_detect(title, "Patient 2")         ~ "P2",
+    str_detect(title, "Control subject 1") ~ "NC1",
+    str_detect(title, "Control subject 2") ~ "NC2",
+    str_detect(title, "Control subject 3") ~ "NC3",
+    TRUE ~ NA_character_
+  )
+}
+
+make_ruxolitinib_metadata <- function(dataset_id, pheno_data) {
+  if (dataset_id == "GSE80342") {
+    week_raw     <- get_pheno_col(pheno_data, "week:ch1")
+    response_raw <- get_pheno_col(pheno_data, "response:ch1")
+    metadata <- tibble(
+      study          = dataset_id,
+      sample_id      = rownames(pheno_data),
+      title          = get_pheno_col(pheno_data, "title"),
+      patient_id     = get_pheno_col(pheno_data, "patientid:ch1"),
+      week           = suppressWarnings(as.numeric(if_else(week_raw == "N", NA_character_, week_raw))),
+      disease_status = if_else(response_raw == "NC", "normal", "alopecia areata"),
+      treatment      = if_else(response_raw == "NC", "none", "ruxolitinib"),
+      response_group = case_when(
+        response_raw == "R"  ~ "Responder",
+        response_raw == "NR" ~ "Non-responder",
+        response_raw == "NC" ~ "Healthy control",
+        TRUE                 ~ "Unlabelled"
+      ),
+      batch = paste("RNA batch", get_pheno_col(pheno_data, "rnabatch:ch1"))
+    )
+  } else {
+    title     <- get_pheno_col(pheno_data, "title")
+    disease   <- get_pheno_col(pheno_data, "disease:ch1")
+    treatment <- recode(get_pheno_col(pheno_data, "treatment:ch1"), ruxolinitib = "ruxolitinib")
+    metadata <- tibble(
+      study          = dataset_id,
+      sample_id      = rownames(pheno_data),
+      title          = title,
+      patient_id     = parse_gse58573_patient(title),
+      week           = suppressWarnings(as.numeric(get_pheno_col(pheno_data, "weeks of treatment:ch1"))),
+      disease_status = disease,
+      treatment      = treatment,
+      response_group = if_else(disease == "normal", "Healthy control", "Unlabelled treated"),
+      batch          = "GSE58573 batch not labelled"
+    )
+  }
+  metadata |>
+    mutate(
+      treatment_phase = case_when(
+        disease_status == "normal"                           ~ "Healthy control",
+        treatment == "ruxolitinib" & week == 0              ~ "Baseline AA",
+        treatment == "ruxolitinib" & week > 0               ~ "Post-ruxolitinib AA",
+        TRUE                                                 ~ "Other"
+      ),
+      week_group       = if_else(is.na(week), "Control", paste0("Week ", week)),
+      patient_study_id = paste(study, patient_id, sep = "_")
+    )
+}
+
+rux_metadata <- bind_rows(lapply(rux_study_ids, function(id) {
+  make_ruxolitinib_metadata(id, pheno_objects[[id]])
+}))
+
+# Combine probes & ComBat
+common_probes <- Reduce(intersect, lapply(expr_objects, rownames))
+combined_expr <- do.call(cbind, lapply(rux_study_ids, function(id) {
+  expr_objects[[id]][common_probes, , drop = FALSE]
+}))
+
+rux_metadata <- rux_metadata |>
+  filter(sample_id %in% colnames(combined_expr)) |>
+  arrange(match(sample_id, colnames(combined_expr)))
+
+rux_sample_labels <- tibble(
+  sample_id = colnames(combined_expr),
+  dataset   = rep(rux_study_ids, times = sapply(expr_objects, ncol))
+) |>
+  left_join(rux_metadata |> select(sample_id, treatment_phase), by = "sample_id") |>
+  mutate(treatment_status = case_when(
+    treatment_phase == "Healthy control"     ~ "healthy",
+    treatment_phase == "Baseline AA"         ~ "AA_baseline",
+    treatment_phase == "Post-ruxolitinib AA" ~ "AA_post_treatment",
+    TRUE                                      ~ "AA_baseline"
+  ))
+
+bio_model_rux <- model.matrix(~ treatment_status, data = rux_sample_labels)
+combined_expr <- suppressMessages(suppressWarnings(
+  ComBat(dat = combined_expr, batch = rux_sample_labels$dataset, mod = bio_model_rux)
+))
+
+# Labelled baseline matrix
+labelled_baseline <- rux_metadata |>
+  filter(
+    study           == "GSE80342",
+    treatment_phase == "Baseline AA",
+    response_group  %in% c("Responder", "Non-responder")
+  )
+labelled_samples <- labelled_baseline$sample_id
+
+response_metadata <- labelled_baseline |>
+  transmute(
+    sample_id,
+    patient_id,
+    batch,
+    response_group  = factor(response_group, levels = c("Non-responder", "Responder")),
+    response_binary = if_else(response_group == "Responder", 1L, 0L)
+  )
+
+response_probe_expr <- combined_expr[, labelled_samples, drop = FALSE]
+response_probe_expr <- response_probe_expr[complete.cases(response_probe_expr), , drop = FALSE]
+response_probe_expr <- response_probe_expr[apply(response_probe_expr, 1, var) > 0, , drop = FALSE]
+
+feature_data <- fData(gse_objects[["GSE80342"]]) |>
+  as_tibble(rownames = "probe_id") |>
+  transmute(
+    probe_id,
+    gene_symbol = str_squish(`Gene Symbol`)
+  ) |>
+  mutate(
+    gene_symbol = na_if(gene_symbol, ""),
+    gene_symbol = na_if(gene_symbol, "---")
+  )
+
+probe_gene_map <- feature_data |>
+  filter(probe_id %in% rownames(response_probe_expr), !is.na(gene_symbol)) |>
+  separate_rows(gene_symbol, sep = " /// ") |>
+  mutate(gene_symbol = str_squish(gene_symbol)) |>
+  filter(gene_symbol != "") |>
+  distinct(probe_id, gene_symbol)
+
+response_gene_tbl <- response_probe_expr |>
+  as.data.frame(check.names = FALSE) |>
+  rownames_to_column("probe_id") |>
+  inner_join(probe_gene_map, by = "probe_id") |>
+  group_by(gene_symbol) |>
+  summarise(across(all_of(labelled_samples), ~ median(.x, na.rm = TRUE)), .groups = "drop")
+
+response_gene_expr <- response_gene_tbl |>
+  select(all_of(labelled_samples)) |>
+  as.matrix()
+rownames(response_gene_expr) <- response_gene_tbl$gene_symbol
+response_gene_expr <- response_gene_expr[complete.cases(response_gene_expr), , drop = FALSE]
+response_gene_expr <- response_gene_expr[apply(response_gene_expr, 1, var) > 0, , drop = FALSE]
+
+# ── Feature selection: Limma moderated t-test, top 8 genes ───────────────────
+variance_ranking <- tibble(
+  gene_symbol = rownames(response_gene_expr),
+  variance    = apply(response_gene_expr, 1, var, na.rm = TRUE)
+) |>
+  arrange(desc(variance))
+
+top_genes <- head(variance_ranking$gene_symbol, 8)
+
+# Fit final model on all labelled data (limma top 8) 
+selected_expr  <- response_gene_expr[top_genes, , drop = FALSE]
+gene_means_all <- rowMeans(selected_expr)
+gene_sds_all   <- apply(selected_expr, 1, sd)
+scaled_expr    <- (selected_expr - gene_means_all) / gene_sds_all
+
+final_model_data <- response_metadata |>
+  mutate(signature_score = colMeans(scaled_expr))
+
+final_model <- suppressWarnings(suppressMessages(
+  glmer(response_binary ~ signature_score + (1 | batch),
+        data    = final_model_data,
+        family  = binomial(link = "logit"),
+        nAGQ    = 0,
+        control = glmerControl(optimizer = "bobyqa"))
+))
+
+# Model coefficients table
+model_coefs <- variance_ranking |>
+  filter(gene_symbol %in% top_genes) |>
+  mutate(
+    rank            = row_number(),
+    mean_expr       = gene_means_all[gene_symbol],
+    sd_expr         = gene_sds_all[gene_symbol],
+    relative_weight = variance / sum(variance),
+    direction       = case_when(
+      mean_expr > median(response_metadata$response_binary) ~ "Higher in Responder",
+      TRUE ~ "Lower in Responder"
+    )
+  ) |>
+  arrange(rank)
+
+model_coefs |>
+  select(Rank = rank, Gene = gene_symbol,
+         `Variance`        = variance,
+         `Relative Weight` = relative_weight,
+         Direction         = direction)
+
+# Long-format expression data for gene plots 
+expression_data <- response_gene_expr[top_genes, , drop = FALSE] |>
+  as.data.frame() |>
+  rownames_to_column("gene") |>
+  pivot_longer(-gene, names_to = "sample_id", values_to = "expression") |>
+  left_join(response_metadata |> select(sample_id, response_group), by = "sample_id")
+```
+
+```{r}
+ui <- page_navbar(
+  title = "Alopecia Areata Ruxolitinib Response Tool",
+  theme = bs_theme(
+    version    = 5,
+    bootswatch = "lux",
+    primary    = "#0066CC"
+  ),
+
+  nav_panel(
+    "Home",
+    layout_sidebar(
+      sidebar = sidebar(
+        h4("Patient Selection"),
+        selectInput(
+          "patient_id",
+          "Select Existing Patient",
+          choices = c("-- New Patient --", sort(unique(response_metadata$patient_id)))
+        ),
+        hr(),
+        conditionalPanel(
+          condition = "input.patient_id == '-- New Patient --'",
+          h5("New Patient Gene Expression"),
+          helpText("Enter the ComBat-corrected expression value for each gene."),
+          textInput("new_patient_id", "Patient ID", placeholder = "e.g. R13"),
+          uiOutput("gene_inputs"),
+          actionButton(
+            "add_patient",
+            "Add to Patient List",
+            icon  = icon("user-plus"),
+            class = "btn-secondary w-100 mt-2"
+          )
+        ),
+        hr(),
+        actionButton(
+          "optimise",
+          "Run Risk Assessment",
+          icon  = icon("stethoscope"),
+          class = "btn-primary w-100 btn-lg"
+        ),
+        hr(),
+        wellPanel(
+          style = "background: #f8f9fa; border-left: 4px solid #0066CC; padding: 12px;",
+          h5(icon("circle-info"), "Data entry guide:"),
+          tags$ul(
+            style = "padding-left: 20px; margin-bottom: 0;",
+            tags$li(tags$strong("Sample: "), "GPL570 probe data"),
+            tags$li(tags$strong("Units: "), "Log2 Normalised expression"),
+            tags$li(tags$strong("Note: "), "Enter values for all 8 genes for accurate prediction")
+          )
+        )
+      ),
+
+      card(
+        card_header("Patient Risk Assessment & Diagnostics"),
+        fluidRow(
+          column(6,
+            value_box(
+              title = "Predicted Response",
+              value = textOutput("predicted_response"),
+              theme = "primary",
+              p("Likelihood of responding to ruxolitinib based on baseline gene expression",
+                style = "font-size: 0.75em; opacity: 0.85; margin-top: 6px;")
+            )
+          ),
+          column(6,
+            value_box(
+              title = "Response Confidence",
+              value = textOutput("risk_group"),
+              theme = "warning",
+              p("How strongly the model predicts outcome based on the gene expression profile",
+                style = "font-size: 0.75em; opacity: 0.85; margin-top: 6px;")
+            )
+          )
+        ),
+        br(),
+        fluidRow(
+          column(12,
+            card(
+              card_header("Gene Expression Diagnostics"),
+              selectInput(
+                "gene_select",
+                "Select Gene:",
+                choices  = top_genes,
+                selected = top_genes[1]
+              ),
+              plotOutput("gene_plot", height = "400px")
+            )
+          )
+        ),
+        br(),
+        uiOutput("recommendation_card")
+      )
+    )
+  )
+)
+
+# SERVER 
+server <- function(input, output, session) {
+
+  output$gene_inputs <- renderUI({
+    cohort_means <- round(gene_means_all, 2)
+    tagList(
+      lapply(top_genes, function(g) {
+        numericInput(
+          inputId = paste0("gene_", make.names(g)),
+          label   = g,
+          value   = cohort_means[g],
+          step    = 0.01
+        )
+      })
+    )
+  })
+
+  # Custom patient list
+  custom_patients <- reactiveVal(list())
+
+  observeEvent(input$add_patient, {
+    pid <- trimws(input$new_patient_id)
+    req(nchar(pid) > 0)
+
+    # Collect entered expression values
+    expr_vals <- setNames(
+      sapply(top_genes, function(g) {
+        val <- input[[paste0("gene_", make.names(g))]]
+        if (is.null(val)) gene_means_all[g] else as.numeric(val)
+      }),
+      top_genes
+    )
+
+    new_entry <- list(patient_id = pid, expr_vals = expr_vals)
+    current   <- custom_patients()
+    current[[pid]] <- new_entry
+    custom_patients(current)
+
+    # Add to dropdown
+    existing <- isolate(input$patient_id)
+    all_ids  <- c("-- New Patient --",
+                  sort(unique(response_metadata$patient_id)),
+                  names(custom_patients()))
+    updateSelectInput(session, "patient_id",
+                      choices  = all_ids,
+                      selected = pid)
+
+    showNotification(paste("Patient", pid, "added to list."), type = "message")
+  })
+
+  # Core prediction
+  patient_prediction <- eventReactive(input$optimise, {
+    pid <- input$patient_id
+    req(pid != "-- New Patient --")
+
+    # Custom (manually entered) patient
+    if (pid %in% names(custom_patients())) {
+      entry     <- custom_patients()[[pid]]
+      expr_vals <- entry$expr_vals[top_genes]
+
+      scaled_vals <- (expr_vals - gene_means_all) / gene_sds_all
+      sig_score   <- mean(scaled_vals, na.rm = TRUE)
+
+      new_data  <- tibble(signature_score = sig_score,
+                          batch           = response_metadata$batch[1])
+      pred_prob <- as.numeric(predict(final_model, newdata = new_data,
+                                      type = "response", re.form = NA))
+
+      return(list(patient_id = pid,
+                  pred_prob  = pred_prob,
+                  sample_id  = NA_character_,
+                  expr_vals  = expr_vals,
+                  source     = "manual"))
+    }
+
+    # Existing dataset patient
+    sample_row <- response_metadata |> filter(patient_id == pid)
+    if (nrow(sample_row) == 0) return(NULL)
+
+    sid         <- sample_row$sample_id[1]
+    expr_vals   <- response_gene_expr[top_genes, sid]
+    scaled_vals <- (expr_vals - gene_means_all) / gene_sds_all
+    sig_score   <- mean(scaled_vals, na.rm = TRUE)
+
+    new_data  <- tibble(signature_score = sig_score, batch = sample_row$batch[1])
+    pred_prob <- as.numeric(predict(final_model, newdata = new_data,
+                                    type = "response", re.form = NA))
+
+    list(patient_id = pid,
+         pred_prob  = pred_prob,
+         sample_id  = sid,
+         expr_vals  = expr_vals,
+         source     = "selected")
+  })
+  
+  output$predicted_response <- renderText({
+    pred <- patient_prediction()
+    req(pred)
+    if_else(pred$pred_prob >= 0.5, "Responder", "Non-responder")
+  })
+  
+   output$risk_group <- renderText({
+    pred <- patient_prediction()
+    req(pred)
+    case_when(
+      pred$pred_prob >= 0.70 ~ "High Confidence",
+      pred$pred_prob >= 0.30 ~ "Moderate Confidence",
+      TRUE                   ~ "Low Confidence"
+    )
+  })
+  
+  # ── Plot 1: Probability distribution ─────────────────────────────────────
+  output$response_distribution <- renderPlot({
+    pred <- patient_prediction()
+    req(pred)
+
+    patient_prob <- metadata_with_prob |> filter(sample_id == pred$sample_id)
+
+    p <- ggplot(metadata_with_prob,
+                aes(x = responder_status, y = treatment_probability, fill = responder_status)) +
+      geom_boxplot(alpha = 0.55, outlier.shape = NA, width = 0.45) +
+      geom_jitter(aes(colour = responder_status), width = 0.12, alpha = 0.55, size = 2.5, shape = 16) +
+      scale_fill_manual(values   = c("Responder" = "#0066CC", "Non-responder" = "#CC3300")) +
+      scale_colour_manual(values = c("Responder" = "#0066CC", "Non-responder" = "#CC3300")) +
+      coord_cartesian(ylim = c(
+        max(0, quantile(metadata_with_prob$treatment_probability, 0.05) - 0.05),
+        min(1, quantile(metadata_with_prob$treatment_probability, 0.95) + 0.05)
+      )) +
+      theme_minimal(base_size = 13) +
+      labs(x = "", y = "Predicted Treatment Probability", fill = "Group", colour = "Group") +
+      guides(fill = guide_legend(override.aes = list(shape = 21))) +
+      theme(legend.position = "bottom")
+
+    if (nrow(patient_prob) > 0) {
+      p <- p +
+        geom_point(data = patient_prob,
+                   aes(x = responder_status, y = treatment_probability),
+                   colour = "red", size = 5, shape = 18) +
+        annotate("text", x = patient_prob$responder_status,
+                 y = patient_prob$treatment_probability + 0.03,
+                 label = paste("Patient", pred$patient_id),
+                 colour = "red", size = 3.5, fontface = "bold")
+    } else if (pred$source == "manual") {
+      p <- p +
+        geom_hline(yintercept = pred$pred_prob, linetype = "dashed", colour = "red", linewidth = 0.8) +
+        annotate("text", x = 1.5, y = pred$pred_prob + 0.03,
+                 label = paste("Patient", pred$patient_id, "(new)"),
+                 colour = "red", size = 3.5, fontface = "bold")
+    }
+    p
+  })
+
+  # Plot 2: Gene expression boxplot
+  output$gene_plot <- renderPlot({
+    pred      <- patient_prediction()
+    req(pred)
+    gene_name <- input$gene_select
+
+    gene_data <- expression_data |> filter(gene == gene_name)
+
+    # Get expression value — from dataset or manually entered
+    patient_expr_val <- if (!is.na(pred$sample_id)) {
+      response_gene_expr[gene_name, pred$sample_id]
+    } else {
+      pred$expr_vals[gene_name]
+    }
+
+    patient_response <- if (!is.na(pred$sample_id)) {
+      response_metadata |> filter(sample_id == pred$sample_id) |>
+        pull(response_group) |> as.character()
+    } else {
+      # Place manual patient in whichever group their probability suggests
+      if_else(pred$pred_prob >= 0.5, "Responder", "Non-responder")
+    }
+
+    patient_point <- tibble(
+      gene           = gene_name,
+      sample_id      = pred$sample_id,
+      expression     = patient_expr_val,
+      response_group = patient_response
+    )
+
+    ggplot(gene_data, aes(x = response_group, y = expression, fill = response_group)) +
+      geom_boxplot(alpha = 0.55, outlier.shape = NA, width = 0.45) +
+      geom_jitter(aes(colour = response_group), width = 0.12, alpha = 0.5, size = 2) +
+      geom_point(data = patient_point, aes(x = response_group, y = expression),
+                 colour = "red", size = 5, shape = 18) +
+      annotate("text",
+               x     = patient_point$response_group,
+               y     = patient_expr_val + 0.1 * diff(range(gene_data$expression)),
+               label = paste("Patient", pred$patient_id),
+               colour = "red", size = 3.5, fontface = "bold") +
+      scale_fill_manual(values   = c("Responder" = "#0066CC", "Non-responder" = "#CC3300")) +
+      scale_colour_manual(values = c("Responder" = "#0066CC", "Non-responder" = "#CC3300")) +
+      coord_flip() +
+      theme_minimal(base_size = 13) +
+      labs(title = paste("Expression Distribution:", gene_name),
+           x = "", y = "Expression Level (ComBat-corrected)",
+           fill = "Group", colour = "Group") +
+      theme(legend.position = "bottom")
+      })
+}
+
+shinyApp(ui, server)
+```
+
+```{r}
+# AI Acknowledgement
+
+# We acknowledge the use of generative-AI in the shiny app creation.
+# Model: Claude
+# Publisher: Anthropic
+# Description: GEO data extraction assistance, shiny app aesthetics, editing and debugging
+
+```
