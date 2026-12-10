@@ -1,0 +1,213 @@
+---
+title: "Biomed 22 Interdisciplinary: Joint project report"
+subtitle: "DATA3888 Data Science Capstone"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    toc-location: left
+    number-sections: true
+---
+
+
+
+# Executive Summary
+
+**Alopecia Areata** is an autoimmune hair-loss condition with substantial variation in treatment response between patients. This project investigated whether baseline skin **gene-expression profiles** could be used to predict response to **Ruxolitinib**, an off-label medication for adult **Alopecia Areata**. The practical motivation is that **Ruxolitinib** treatment may involve side effects and uncertain benefit, so an exploratory pre-treatment response score could help assess whether baseline samples contain useful predictive information.
+
+Public **GEO microarray datasets** were used for the analysis. The final response-prediction workflow focused on **GSE80342** and **GSE58573** because both include **Ruxolitinib**-treated **Alopecia Areata** samples. The datasets were merged on their shared **GPL570 probes** after **Data Harmonisation** of sample metadata into a common schema. **ComBat Batch Correction** was then applied with study as the batch variable and treatment status as a preserved covariate, removing study-level technical variation while retaining the biological signal. The supervised modelling task used a small labelled baseline cohort from the selected datasets.
+
+Four **Feature Selection** methods were compared: **variance ranking**, **t-tests**, **Limma**, and **LASSO**. The strongest exploratory model used the top 8 variance-ranked genes to construct a response signature. Under nested leave-one-out **Cross-Validation**, this **Variance 8 Mixed Effects Model** showed promising separation between responders and non-responders, with a reported **Area Under the Receiver Operating Characteristic Curve (ROC AUC)** of 0.852. This metric was used to gauge how well the model separated responders from non-responders, suggesting that baseline transcriptomic profiles may contain a measurable signal associated with later **Ruxolitinib** response.
+
+The findings should be interpreted cautiously. The labelled cohort is small and class-imbalanced; therefore, the current model should be considered an exploratory research prototype rather than a clinically validated prediction tool. Larger external cohorts will be needed to test whether the response signal is robust and generalisable.
+
+
+# Project Introduction
+
+**Research Question:** Can baseline skin gene-expression profiles from **Alopecia Areata** patients be used to predict response or non-response to **Ruxolitinib** treatment?
+
+
+## Background Information
+
+**Alopecia Areata** is a chronic, immune-mediated disorder in which inflammatory activity targets anagen hair follicles, producing non-scarring hair loss that may recur and substantially affect quality of life. The condition is clinically disruptive because visible hair loss can require ongoing medical management and psychosocial support, and treatment response remains variable across patients (Lepe et al., 2024; Al-Sowayan et al., 2024).
+
+Current management includes topical or intralesional corticosteroids, contact immunotherapy, and systemic or targeted therapies for more extensive disease, although existing treatments may have limited durability, variable response, or adverse-effect constraints (Cunliffe, 2022). **Ruxolitinib** is a **Janus kinase (JAK) 1/2 inhibitor** that reduces cytokine-driven inflammatory signalling and has established dermatological applications, with emerging off-label interest in **Alopecia Areata** because **JAK-STAT signalling** is implicated in follicular immune dysregulation (Haq & Adnan, 2023; Datta et al., 2026).
+
+This project used public microarray data generated on the **GPL570 Affymetrix Human Genome U133 Plus 2.0 Array** because it provides a shared human **gene-expression platform** across relevant **GEO studies** and supports harmonised analysis of patient-derived, **in-vivo skin samples** rather than purely in-vitro models (National Center for Biotechnology Information [NCBI], n.d.). The labelled modelling data came from **twelve patients** sampled at baseline and followed during a **12-week Ruxolitinib treatment** study.
+
+## Data Information
+
+Two public **GEO datasets** were selected for analysis, both generated on the **GPL570 Affymetrix Human Genome U133 Plus 2.0 Array** platform. The shared platform enabled the datasets to be combined at the expression level using **54,675 common probes**.
+
+**GSE80342** contained **31 samples** from **Ruxolitinib**-treated **Alopecia Areata** patients. This dataset included explicit responder/non-responder (**R/NR**) labels and provided the labelled baseline cohort used for modelling. In total, **12 baseline samples** from patients followed through a 12-week treatment-response study were used for the supervised response-prediction task, comprising **9 responders** and **3 non-responders**. Multiple RNA batches were present within this dataset and were therefore accounted for during downstream batch-aware modelling.
+
+**GSE58573** contained **7 samples** from **Alopecia Areata** patients and healthy controls. It did not include explicit **R/NR** labels and was therefore not used for supervised model training. Instead, it was retained as an external trajectory check because paired **week 0** and **week 12** samples were available.
+
+The dataset inclusion and filtering process is summarised in the **PRISMA Diagram**.
+
+
+# Project Overview and PRISMA Diagram
+
+![Figure 1. Project Overview.](figures/overview-final.png){fig-alt="Overview diagram of the alopecia areata ruxolitinib response modelling workflow." width="70%"}
+
+![Figure 2. PRISMA Diagram.](figures/prisma-final-hd.png){fig-alt="PRISMA diagram summarising dataset selection for the project." width="70%"}
+
+# Data Pipeline
+
+## Data Acquisition and Harmonization
+
+ExpressionSet objects for **GSE80342** and **GSE58573** were obtained from **GEO** using the **GEOquery** workflow. For each dataset, phenotype metadata and expression matrices were extracted separately. GEO sample identifiers were then used to match metadata rows to expression matrix columns, ensuring that each expression profile was linked to the correct sample annotation.
+
+The two datasets used different metadata column names and response-label formats, so sample information was harmonised into a shared schema before modelling. This schema included study ID, sample ID, patient ID, disease status, treatment, treatment week, response group, treatment phase, and batch information.
+
+For **GSE80342**, RNA extraction batch information was retained from the raw metadata for later modelling. For **GSE58573**, a treatment-label spelling error was programmatically corrected, patient IDs were extracted from free-text sample titles, and a placeholder batch label was assigned because explicit batch information was unavailable.
+
+Each sample was categorised as **Healthy control**, **Baseline Alopecia Areata** at week 0, or **post-Ruxolitinib Alopecia Areata** at week greater than 0 using a treatment-phase variable derived from disease status, treatment, and timepoint. The expression matrices were then merged by intersecting shared probe IDs, producing a combined matrix of **54,675 shared probes across 38 samples**. Expression values were determined to already be on a log2 scale, so no additional transformation was applied.
+
+## Batch Correction
+
+When samples from separate **GEO studies** are combined, systematic technical differences may arise from sample handling, laboratory workflow, or study-specific processing rather than underlying biology. If uncorrected, these **batch effects** can cause samples to cluster by study instead of disease or treatment status, potentially biasing downstream modelling.
+
+This issue was assessed using **Principal Component Analysis (PCA)** on the combined pre-correction expression matrix. The pre-correction PCA showed separation by study, indicating the presence of study-level technical variation. **ComBat Batch Correction** was then applied with study as the batch variable and treatment status included as a biological covariate, allowing study-level variation to be reduced while preserving known biological structure. After correction, **GSE80342** and **GSE58573** samples showed improved overlap in PCA space, suggesting that study-level variation had been reduced while preserving the combined matrix for downstream feature selection and modelling. The diagnostic PCA is provided in **Appendix 3**.
+
+## Feature Selection
+
+**Feature Selection** was performed using the combined, batch-corrected expression matrix, but was restricted to the **12 labelled baseline samples** from **GSE80342**. **GSE58573** contributed to the shared expression space during batch correction but was excluded from supervised ranking because it does not contain responder/non-responder labels. Probe-level expression was first collapsed to gene-level expression by taking the median across probes mapping to the same gene symbol.
+
+Four ranking strategies were used to identify genes likely to distinguish responders from non-responders. **Variance ranking** ordered genes by expression variability across labelled samples without using response labels, providing an unsupervised baseline. A two-sample **t-test** ranked genes by differential expression between responders and non-responders. **Limma** fitted gene-wise linear models using moderated statistics and empirical Bayes variance shrinkage, which is useful for small-sample settings. **LASSO** penalised logistic regression ranked genes according to the order in which they entered the model as regularisation was relaxed.
+
+Six feature-count thresholds were tested for each method: **2, 4, 8, 12, 16, and 20 genes**. To avoid data leakage, feature ranking was re-run from scratch within each cross-validation fold using only the training samples.
+
+## Modelling
+
+For each selected gene set, expression values were z-score normalised within each fold using only the training-set means and standard deviations. A single **signature score** was then calculated for each sample as the mean of the scaled expression values across the selected genes.
+
+A **Mixed Effects Model** was fitted using logistic regression. The fixed effect was the **signature score**, meaning the model estimated one overall relationship between the expression signature and response probability. The random effect was **RNA extraction batch**, allowing baseline response probabilities to vary by batch while preserving the shared signature-score effect. Because the labelled cohort was imbalanced, class-balanced weights were used during model fitting. This structure allowed the model to estimate response probability while accounting for batch variation within **GSE80342**.
+
+## Cross-Validation
+
+Nested leave-one-out **Cross-Validation (LOOCV)** was used to evaluate model performance across the **12 labelled baseline samples**. In each iteration, one sample was held out as the test sample and the remaining eleven samples were used for training. Feature selection, scaling, signature-score construction, and model fitting were repeated inside each fold so that the held-out sample had no influence on gene ranking or model training.
+
+For each held-out sample, the fitted model produced a response probability. If model convergence failed, the prediction was recorded as missing rather than forcing an unstable estimate, preserving the integrity of the evaluation procedure.
+
+## Performance Evaluation
+
+Following nested **LOOCV**, predictions from all test folds were combined to evaluate overall performance for each model configuration. The main threshold-independent metric was **Area Under the Receiver Operating Characteristic Curve (ROC AUC)**, which measures how well predicted probabilities separate responders from non-responders.
+
+Classification-based metrics were also calculated. Sensitivity and specificity were computed across candidate probability thresholds, and the **Youden Index** was then calculated as **sensitivity + specificity - 1** to select the threshold with the best balance between responder detection and non-responder exclusion. This evaluation was repeated across all four feature-selection methods and six feature-count thresholds, resulting in **24 model configurations**.
+
+As an external biology-consistency check, the final **Variance 8** signature was also applied to **GSE58573**, which contains two paired **Alopecia Areata** patients sampled at week 0 and week 12 after **Ruxolitinib** treatment, alongside three healthy controls. Expression was z-scored using the **GSE80342** training-derived means and standard deviations. This check was treated as directional validation only, because **GSE58573** has no GEO-provided responder/non-responder labels and only two paired treated patients. The resulting patient trajectories are shown in **Appendix 4**; both move toward the healthy-control signature range, and the associated clinical paper reports near-complete hair regrowth after oral ruxolitinib treatment, supporting interpretation of these treated patients as responders (Xing et al., 2014).
+
+The resulting metrics were compared to identify feature-selection approaches that provided both predictive performance and biologically meaningful candidate biomarkers.
+
+# Modelling Results
+
+## Model Performance
+
+![Figure 3. Distribution of ROC AUC values across feature-selection methods under nested LOOCV. Selected candidate models are highlighted.](figures/auc-plot.png){fig-alt="AUC distribution boxplot across Variance, Limma, T-test, and LASSO feature-selection methods." width="70%"}
+
+A total of **24 model configurations** were evaluated using four feature-selection approaches and six feature-count thresholds. Performance was assessed using nested **LOOCV** and summarised using **ROC AUC**, sensitivity, specificity, and the Youden **J-statistic**.
+
+![Figure 4. Confusion-matrix and threshold-metric summary for the selected candidate models, ranked by nested-LOOCV AUC.](figures/model-confusion-summary.png){fig-alt="Table comparing Limma 8, Variance 2, and Variance 8 using confusion matrix counts, AUC, J-statistic, sensitivity, and specificity." width="85%"}
+
+Although **Limma 20** achieved the highest performance in **Figure 3**, it was rejected because perfect performance from a 20-gene model trained on only 12 samples is highly suggestive of overfitting. **Variance 2** was also rejected because the two-gene signature was too narrow, relying on one sex-linked gene and one additional gene despite **Alopecia Areata** affecting both females and males. **Limma 8** remained a strong comparator, but the final selected model was the **Variance 8 Mixed Effects Model** because it retained strong performance while offering a more coherent biological interpretation. Under nested **LOOCV**, **Variance 8** achieved a **ROC AUC of 0.852** and, at the **Youden-index** threshold, achieved **sensitivity = 1.000**, **specificity = 0.667**, and **J-statistic = 0.667**. Its selected genes included sex-chromosome markers and hair-shaft keratin-associated genes, supporting interpretation as a broader follicle-viability signal rather than a very narrow marker set.
+
+# Risk Calculator: Shiny App
+
+## Shiny App
+
+![Figure 5. Alopecia Areata Ruxolitinib Response Tool showing patient selection, response prediction, confidence output, and gene-expression diagnostics.](figures/shiny.png){fig-alt="Screenshot of the Alopecia Areata Ruxolitinib Response Tool Shiny application." width="70%"}
+
+The **Alopecia Areata Ruxolitinib Response Tool** is an interactive **Shiny** application designed to help clinicians predict treatment response in future patients. The application features a patient selection panel and a main panel displaying the patient risk assessment and diagnostics.
+
+The sidebar allows the clinician to either select an existing patient from the dataset or manually enter a new patient's gene expression values. Manual entry requires **ComBat-batch-corrected, log2-normalised expression values** from the **GPL570 probe data** (see **Appendix 1**), with a guide pre-filled using the cohort average as a reference point.
+
+Gene expression diagnostics are displayed in the form of boxplots, representing each of the **8 genes** (see **Appendix 2**) and distributed across responders and non-responders. The current viewed patient is highlighted as a red dot to indicate its position across the cohort, allowing for visual assessment of where their profile aligns.
+
+# Future Steps
+
+## Limitations
+
+The main limitation of this project is the small labelled training cohort, with only **12 baseline samples** and a class imbalance of **9 responders** to **3 non-responders**. As a result, performance estimates should be interpreted cautiously and should not be treated as clinically validated.
+
+The external trajectory check using **GSE58573** was also limited because the dataset lacks responder/non-responder labels and contains only a small number of paired samples. Therefore, it cannot function as a true independent validation cohort.
+
+A further limitation is the handling of batch effects. The workflow used both **ComBat Batch Correction** and a **Mixed Effects Model** with RNA batch included as a random effect. While this approach aimed to reduce technical variation, it may introduce over-correction if biological and batch effects are partially confounded. Because the labelled cohort is small, estimates of batch-specific effects may also be unstable.
+
+## Further Direction
+
+Future work should validate the **Variance 8** response signature in a larger, prospectively collected cohort with balanced responder and non-responder groups. External validation with labelled **Ruxolitinib** response data will be required to determine whether the observed signal is robust and generalisable.
+
+Future research should also assess whether the signature applies to other **JAK inhibitors** used in **Alopecia Areata** and whether integrating clinical variables with baseline gene expression improves predictive performance.
+
+# Student Contribution
+
+## Anika Bahuguna
+
+Managed dataset documentation, GitHub administration, Google Drive setup and administration, weekly notes for absent members, meeting scheduling, consultation booking and attendance, and final document submission. Proposed **Vitamin D deficiency** as an early candidate topic, conducted online research on **Alopecia Areata** and **Ruxolitinib**, performed exploratory analysis on selected datasets, built the final **EDA pipeline**, and contributed to primitive and refined feature-selection methods. Created reproducible **Quarto** formats for both the presentation slides and final report, including report formatting, sectioning, UI design, and document structure. Contributed major writing to weekly updates, slides, background information, data information, and content editing. Presented the modelling results and final recommendations in the oral presentation and made minor edits to the final overview diagram.
+
+## Chulong Wen
+
+Completed the **Executive Summary** and **Data Information** sections of the report.
+
+## Fiona Zhu
+
+Discussed and researched **Alopecia Areata**, designed, implemented, and edited the **Shiny App** UI and code, participated in presentation preparation and the Shiny demonstration, and wrote and edited the Shiny section of the report.
+
+## Natsu Lu
+
+Conducted early background research on colour blindness and glaucoma, contributed to project-direction and dataset-selection discussions, explored mixed-effects modelling approaches, assisted with model evaluation and interpretation, supported presentation preparation, and contributed to the **Performance Evaluation**, **Results**, and **Discussion** sections of the report.
+
+## Regina Theodora
+
+Designed and developed the final **Project Overview** and **PRISMA** diagrams and contributed to outlining the report.
+
+## Sameen Islam
+
+Discussed and proposed candidate pathways including **Alopecia Areata**, **Vitamin D deficiency**, and **oral cancer**. Maintained the weekly meeting update slides, conducted EDA on candidate datasets including **GSE58573**, implemented the **ComBat batch correction** code, produced pre- and post-ComBat **PCA** code, built the modelling code, implemented the nested **LOOCV** framework, and implemented model evaluation metrics. Delivered the introduction, dataset preview, and model strategy sections of the presentation, drafted the final results communication for the report, implemented the external trajectory check, and drafted its report section.
+
+# References
+
+Al-Sowayan, N. S., AlRebdi, A. K., & AlMarwani, M. K. (2024). Understanding alopecia areata: Types, causes, and latest therapeutic approaches. *Journal of Biosciences and Medicines, 12*, 323-333. https://doi.org/10.4236/jbm.2024.1211027
+
+Cunliffe, T. (2022, May 28). *Alopecia areata*. Primary Care Dermatology Society. https://www.pcds.org.uk/clinical-guidance/alopecia-areata
+
+Datta, S., Singh, S., Chakraborty, D., De, A., & Dhar, S. (2026). Ruxolitinib: A novel molecule in the management of dermatological disorders. *Indian Journal of Skin Allergy, 5*, 34-39. https://doi.org/10.25259/IJSA_9_2023
+
+Haq, M., & Adnan, G. (2023). Ruxolitinib. In *StatPearls*. StatPearls Publishing. https://www.ncbi.nlm.nih.gov/books/NBK570600/
+
+Lepe, K., Syed, H. A., & Zito, P. M. (2024). Alopecia areata. In *StatPearls*. StatPearls Publishing. https://www.ncbi.nlm.nih.gov/books/NBK537000/
+
+National Center for Biotechnology Information. (n.d.). *GPL570: [HG-U133_Plus_2] Affymetrix Human Genome U133 Plus 2.0 Array*. Gene Expression Omnibus. Retrieved May 30, 2026, from https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GPL570
+
+Xing, L., Dai, Z., Jabbari, A., Cerise, J. E., Higgins, C. A., Gong, W., de Jong, A., Harel, S., DeStefano, G. M., Rothman, L., Singh, P., Petukhova, L., Mackay-Wiggan, J., Christiano, A. M., & Clynes, R. (2014). Alopecia areata is driven by cytotoxic T lymphocytes and is reversed by JAK inhibition. *Nature Medicine, 20*, 1043-1049. https://doi.org/10.1038/nm.3645
+
+
+# Appendix
+
+## Appendix 1
+
+![Manual data-entry guide for the Shiny risk calculator.](figures/appendix-1.png){fig-alt="Appendix 1 showing GPL570 expression input guidance for manual Shiny app data entry." width="70%"}
+
+## Appendix 2
+
+![Variance 8 gene signature used in the risk calculator.](figures/appendix-2.png){fig-alt="Appendix 2 showing the eight genes used by the final Variance 8 signature." width="70%"}
+
+## Appendix 3
+
+![PCA of combined GSE80342 and GSE58573 samples before and after ComBat correction.](figures/pca-pre-post-combat.png){fig-alt="PCA plots comparing combined expression data before and after ComBat batch correction." width="70%"}
+
+## Appendix 4
+
+![GSE58573 trajectory check using the final Variance 8 signature.](figures/external-validation.png){fig-alt="Trajectory plot showing two GSE58573 alopecia areata patients moving toward the healthy-control signature range after 12 weeks of ruxolitinib treatment." width="70%"}
+
+
+# Gen-AI Acknowledgement
+
+We acknowledge the use of generative-AI in this document.
+
+**Model:** ChatGPT 5.5
+
+**Publisher:** OpenAI
+
+**Description:** Grammar and spell-check, code formatting, code commenting, debugging, feature implementation, HTML, and CSS.
