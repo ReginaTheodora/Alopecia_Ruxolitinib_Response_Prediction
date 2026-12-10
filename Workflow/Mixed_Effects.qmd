@@ -1,0 +1,618 @@
+---
+title: "Mixed Effects Model with Nested LOOCV Feature Selection"
+format:
+  html:
+    code-fold: true
+    smooth-scroll: true
+    toc: true
+    toc-depth: 3
+    theme: minty
+    highlight-style: github
+    df-print: paged
+    number-sections: true
+editor: visual
+execute:
+  echo: true
+  warning: false
+  message: false
+  error: false
+---
+
+## Setup
+
+```{r}
+#| label: setup-load-ruxolitinib
+library(GEOquery)
+library(limma)
+library(glmnet)
+library(tidyverse)
+library(rmarkdown)
+library(htmltools)
+library(stats)
+library(sva)
+library(lme4)
+library(pROC)
+
+rux_study_ids <- c("GSE80342", "GSE58573")
+project_root <- if (dir.exists("Archive")) {
+  "."
+} else if (dir.exists(file.path("..", "Archive"))) {
+  ".."
+} else {
+  "."
+}
+
+candidate_cache_dirs <- c(
+  file.path(project_root, "rds_cache"),
+  file.path(project_root, "Archive", "OLD_EDA_Pipeline", "rds_cache"),
+  file.path(project_root, "DATA3888_Biomed22", "EDA_Pipeline", "rds_cache")
+)
+
+cache_dir <- candidate_cache_dirs[dir.exists(candidate_cache_dirs)][1]
+
+if (is.na(cache_dir)) {
+  cache_dir <- file.path(project_root, "rds_cache")
+  dir.create(cache_dir)
+}
+load_gse_object <- function(dataset_id) {
+  rds_path <- file.path(cache_dir, paste0(dataset_id, ".rds"))
+  if (file.exists(rds_path)) {
+    readRDS(rds_path)
+  } else {
+    gse_list <- getGEO(dataset_id, GSEMatrix = TRUE)
+    gse_object <- gse_list[[1]]
+    saveRDS(gse_object, rds_path)
+    gse_object
+  }
+}
+
+gse_objects <- set_names(lapply(rux_study_ids, load_gse_object), rux_study_ids)
+expr_objects <- lapply(gse_objects, exprs)
+pheno_objects <- lapply(gse_objects, pData)
+```
+
+## Harmonise Metadata
+
+```{r}
+#| label: harmonise-metadata
+get_pheno_col <- function(pheno_data, col_name) {
+  if (col_name %in% colnames(pheno_data)) {
+    as.character(pheno_data[[col_name]])
+  } else {
+    rep(NA_character_, nrow(pheno_data))
+  }
+}
+parse_gse58573_patient <- function(title) {
+  case_when(
+    str_detect(title, "Patient 1") ~ "P1",
+    str_detect(title, "Patient 2") ~ "P2",
+    str_detect(title, "Control subject 1") ~ "NC1",
+    str_detect(title, "Control subject 2") ~ "NC2",
+    str_detect(title, "Control subject 3") ~ "NC3",
+    TRUE ~ NA_character_
+  )
+}
+make_ruxolitinib_metadata <- function(dataset_id, pheno_data) {
+  if (dataset_id == "GSE80342") {
+    week_raw <- get_pheno_col(pheno_data, "week:ch1")
+    response_raw <- get_pheno_col(pheno_data, "response:ch1")
+    metadata <- tibble(
+      study = dataset_id,
+      sample_id = rownames(pheno_data),
+      title = get_pheno_col(pheno_data, "title"),
+      patient_id = get_pheno_col(pheno_data, "patientid:ch1"),
+      week = suppressWarnings(as.numeric(if_else(week_raw == "N", NA_character_, week_raw))),
+      disease_status = if_else(response_raw == "NC", "normal", "alopecia areata"),
+      treatment = if_else(response_raw == "NC", "none", "ruxolitinib"),
+      response_group = case_when(
+        response_raw == "R" ~ "Responder",
+        response_raw == "NR" ~ "Non-responder",
+        response_raw == "NC" ~ "Healthy control",
+        TRUE ~ "Unlabelled"
+      ),
+      batch = paste("RNA batch", get_pheno_col(pheno_data, "rnabatch:ch1"))
+    )
+  } else {
+    title <- get_pheno_col(pheno_data, "title")
+    disease <- get_pheno_col(pheno_data, "disease:ch1")
+    treatment <- recode(
+      get_pheno_col(pheno_data, "treatment:ch1"),
+      ruxolinitib = "ruxolitinib"
+    )
+    metadata <- tibble(
+      study = dataset_id,
+      sample_id = rownames(pheno_data),
+      title = title,
+      patient_id = parse_gse58573_patient(title),
+      week = suppressWarnings(as.numeric(get_pheno_col(pheno_data, "weeks of treatment:ch1"))),
+      disease_status = disease,
+      treatment = treatment,
+      response_group = if_else(disease == "normal", "Healthy control", "Unlabelled treated"),
+      batch = "GSE58573 batch not labelled"
+    )
+  }
+  metadata |>
+    mutate(
+      treatment_phase = case_when(
+        disease_status == "normal" ~ "Healthy control",
+        treatment == "ruxolitinib" & week == 0 ~ "Baseline AA",
+        treatment == "ruxolitinib" & week > 0 ~ "Post-ruxolitinib AA",
+        TRUE ~ "Other"
+      ),
+      patient_study_id = paste(study, patient_id, sep = "_")
+    )
+}
+rux_metadata <- bind_rows(
+  lapply(rux_study_ids, function(dataset_id) {
+    make_ruxolitinib_metadata(dataset_id, pheno_objects[[dataset_id]])
+  })
+)
+```
+
+## Combine Common Probes
+
+```{r}
+#| label: combine-common-probes
+common_probes <- Reduce(intersect, lapply(expr_objects, rownames))
+combined_expr <- do.call(
+  cbind,
+  lapply(rux_study_ids, function(dataset_id) {
+    expr_objects[[dataset_id]][common_probes, , drop = FALSE]
+  })
+)
+
+rux_metadata <- rux_metadata |>
+  filter(sample_id %in% colnames(combined_expr)) |>
+  arrange(match(sample_id, colnames(combined_expr)))
+stopifnot(identical(rux_metadata$sample_id, colnames(combined_expr)))
+```
+
+## Batch Effect Correction (ComBat)
+
+```{r}
+#| label: combat-batch-correction
+rux_sample_labels <- tibble(
+  sample_id = colnames(combined_expr),
+  dataset = rep(rux_study_ids, times = sapply(expr_objects, ncol))
+) |>
+  left_join(rux_metadata |> select(sample_id, treatment_phase), by = "sample_id") |>
+  mutate(treatment_status = case_when(
+    treatment_phase == "Healthy control" ~ "healthy",
+    treatment_phase == "Baseline AA" ~ "AA_baseline",
+    treatment_phase == "Post-ruxolitinib AA" ~ "AA_post_treatment",
+    TRUE ~ "AA_baseline"
+  ))
+
+bio_model_rux <- model.matrix(~ treatment_status, data = rux_sample_labels)
+
+combined_expr_pre_combat <- combined_expr
+
+combined_expr <- suppressMessages(suppressWarnings(
+  ComBat(dat = combined_expr, batch = rux_sample_labels$dataset, mod = bio_model_rux)
+))
+```
+
+## Labelled Baseline Gene Matrix
+
+```{r}
+#| label: labelled-baseline-matrix
+feature_counts <- c(2, 4, 8, 12, 16, 20)
+labelled_baseline <- rux_metadata |>
+  filter(
+    study == "GSE80342",
+    treatment_phase == "Baseline AA",
+    response_group %in% c("Responder", "Non-responder")
+  )
+labelled_samples <- labelled_baseline$sample_id
+response_metadata <- labelled_baseline |>
+  transmute(
+    sample_id,
+    patient_id,
+    batch,
+    response_group = factor(response_group, levels = c("Non-responder", "Responder")),
+    response_binary = if_else(response_group == "Responder", 1L, 0L)
+  )
+response_probe_expr <- combined_expr[, labelled_samples, drop = FALSE]
+response_probe_expr <- response_probe_expr[complete.cases(response_probe_expr), , drop = FALSE]
+response_probe_expr <- response_probe_expr[apply(response_probe_expr, 1, var) > 0, , drop = FALSE]
+feature_data <- fData(gse_objects[["GSE80342"]]) |>
+  as_tibble(rownames = "probe_id") |>
+  transmute(
+    probe_id,
+    gene_symbol = str_squish(`Gene Symbol`)
+  ) |>
+  mutate(
+    gene_symbol = na_if(gene_symbol, ""),
+    gene_symbol = na_if(gene_symbol, "---")
+  )
+probe_gene_map <- feature_data |>
+  filter(probe_id %in% rownames(response_probe_expr), !is.na(gene_symbol)) |>
+  separate_rows(gene_symbol, sep = " /// ") |>
+  mutate(gene_symbol = str_squish(gene_symbol)) |>
+  filter(gene_symbol != "") |>
+  distinct(probe_id, gene_symbol)
+response_gene_tbl <- response_probe_expr |>
+  as.data.frame(check.names = FALSE) |>
+  rownames_to_column("probe_id") |>
+  inner_join(probe_gene_map, by = "probe_id") |>
+  group_by(gene_symbol) |>
+  summarise(
+    across(all_of(labelled_samples), ~ median(.x, na.rm = TRUE)),
+    .groups = "drop"
+  )
+response_gene_expr <- response_gene_tbl |>
+  select(all_of(labelled_samples)) |>
+  as.matrix()
+rownames(response_gene_expr) <- response_gene_tbl$gene_symbol
+response_gene_expr <- response_gene_expr[complete.cases(response_gene_expr), , drop = FALSE]
+response_gene_expr <- response_gene_expr[apply(response_gene_expr, 1, var) > 0, , drop = FALSE]
+stopifnot(identical(colnames(response_gene_expr), response_metadata$sample_id))
+paged_table(
+  tibble(
+    Labelled_Samples = ncol(response_gene_expr),
+    Candidate_Genes = nrow(response_gene_expr),
+    Responders = sum(response_metadata$response_group == "Responder"),
+    Non_Responders = sum(response_metadata$response_group == "Non-responder")
+  )
+)
+```
+
+## Feature Selection Functions
+
+Each method mirrors the ranking code from Dataset_Workflow.qmd but is wrapped as a function so it can be called on a training-only subset inside the LOOCV loop.
+
+### Variance
+
+```{r}
+#| label: rank-variance
+rank_variance <- function(expr_mat, train_metadata) {
+  tibble(
+    gene_symbol = rownames(expr_mat),
+    variance = apply(expr_mat, 1, var, na.rm = TRUE)
+  ) |>
+    arrange(desc(variance)) |>
+    pull(gene_symbol)
+}
+```
+
+### T-Test
+
+```{r}
+#| label: rank-t-test
+rank_t_test <- function(expr_mat, train_metadata) {
+  group <- train_metadata$response_group
+  map_dfr(rownames(expr_mat), function(gene_symbol) {
+    values <- expr_mat[gene_symbol, ]
+    test_result <- try(
+      t.test(values[group == "Responder"], values[group == "Non-responder"]),
+      silent = TRUE
+    )
+    tibble(
+      gene_symbol = gene_symbol,
+      p_value = if (inherits(test_result, "try-error")) NA_real_ else test_result$p.value,
+      mean_difference = mean(values[group == "Responder"], na.rm = TRUE) -
+        mean(values[group == "Non-responder"], na.rm = TRUE)
+    )
+  }) |>
+    arrange(p_value, desc(abs(mean_difference))) |>
+    pull(gene_symbol)
+}
+```
+
+### Limma
+
+```{r}
+#| label: rank-limma
+rank_limma <- function(expr_mat, train_metadata) {
+  design <- model.matrix(~ response_group, data = train_metadata)
+  fit <- lmFit(expr_mat, design)
+  fit <- eBayes(fit)
+  topTable(
+    fit,
+    coef = "response_groupResponder",
+    number = Inf,
+    sort.by = "P"
+  ) |>
+    as_tibble(rownames = "gene_symbol") |>
+    pull(gene_symbol)
+}
+```
+
+### LASSO
+
+```{r}
+#| label: rank-lasso
+rank_lasso <- function(expr_mat, train_metadata) {
+  x <- t(expr_mat)
+  y <- train_metadata$response_binary
+  set.seed(3888)
+  lasso_fit <- glmnet(
+    x = x,
+    y = y,
+    family = "binomial",
+    alpha = 1,
+    standardize = TRUE
+  )
+  beta_path <- as.matrix(lasso_fit$beta)
+  tibble(
+    gene_symbol = rownames(beta_path),
+    first_nonzero_step = apply(beta_path != 0, 1, function(beta_nonzero) {
+      first_hit <- which(beta_nonzero)[1]
+      ifelse(is.na(first_hit), NA_integer_, first_hit)
+    }),
+    max_abs_coefficient = apply(abs(beta_path), 1, max),
+    selected_by_lasso = !is.na(first_nonzero_step)
+  ) |>
+    arrange(
+      desc(selected_by_lasso),
+      first_nonzero_step,
+      desc(max_abs_coefficient)
+    ) |>
+    pull(gene_symbol)
+}
+```
+
+```{r}
+#| label: rankers-list
+rankers <- list(
+  variance = rank_variance,
+  t_test   = rank_t_test,
+  limma    = rank_limma,
+  lasso    = rank_lasso
+)
+```
+
+## PCA Before vs After ComBat by Feature Selection Method
+
+The PCAs sit outside the nested LOOCV loop and have no effect on the model evaluation below. For each feature selection, features are ranked on the labelled GSE80342 baseline subset and then all combined samples from both studies are projected onto the top features.
+
+The LOOCV in the next section still re-runs ranking per fold on training samples only.
+
+```{r}
+#| label: build-gene-level-matrices
+build_gene_expr_all <- function(probe_mat) {
+  probe_mat <- probe_mat[complete.cases(probe_mat), , drop = FALSE]
+  probe_mat <- probe_mat[apply(probe_mat, 1, var) > 0, , drop = FALSE]
+
+  probe_map <- feature_data |>
+    filter(probe_id %in% rownames(probe_mat), !is.na(gene_symbol)) |>
+    separate_rows(gene_symbol, sep = " /// ") |>
+    mutate(gene_symbol = str_squish(gene_symbol)) |>
+    filter(gene_symbol != "") |>
+    distinct(probe_id, gene_symbol)
+
+  sample_cols <- colnames(probe_mat)
+  gene_tbl <- probe_mat |>
+    as.data.frame(check.names = FALSE) |>
+    rownames_to_column("probe_id") |>
+    inner_join(probe_map, by = "probe_id") |>
+    group_by(gene_symbol) |>
+    summarise(
+      across(all_of(sample_cols), ~ median(.x, na.rm = TRUE)),
+      .groups = "drop"
+    )
+
+  gene_mat <- gene_tbl |> select(all_of(sample_cols)) |> as.matrix()
+  rownames(gene_mat) <- gene_tbl$gene_symbol
+  gene_mat <- gene_mat[complete.cases(gene_mat), , drop = FALSE]
+  gene_mat[apply(gene_mat, 1, var) > 0, , drop = FALSE]
+}
+
+gene_expr_pre  <- build_gene_expr_all(combined_expr_pre_combat)
+gene_expr_post <- build_gene_expr_all(combined_expr)
+```
+
+```{r}
+#| label: pca-per-method-pre-post
+#| fig-width: 12
+#| fig-height: 12
+
+pca_top_n <- max(feature_counts)
+
+ranking_to_pca <- function(gene_mat_full, ranker, method_label, stage_label) {
+  labelled_sub <- gene_mat_full[, labelled_samples, drop = FALSE]
+  labelled_sub <- labelled_sub[apply(labelled_sub, 1, var) > 0, , drop = FALSE]
+
+  ranking <- ranker(labelled_sub, response_metadata)
+  selected <- head(ranking, pca_top_n)
+  selected <- selected[selected %in% rownames(gene_mat_full)]
+
+  pca_input <- gene_mat_full[selected, , drop = FALSE]
+  pca_input <- pca_input[apply(pca_input, 1, var) > 0, , drop = FALSE]
+
+  pca <- prcomp(t(pca_input), center = TRUE, scale. = TRUE)
+  ve  <- round(summary(pca)$importance[2, 1:2] * 100, 1)
+
+  as.data.frame(pca$x[, 1:2]) |>
+    rownames_to_column("sample_id") |>
+    left_join(rux_metadata, by = "sample_id") |>
+    mutate(
+      method  = method_label,
+      stage   = stage_label,
+      ve_pc1  = ve[1],
+      ve_pc2  = ve[2]
+    )
+}
+
+pca_per_method_df <- bind_rows(
+  lapply(names(rankers), function(m) {
+    bind_rows(
+      ranking_to_pca(gene_expr_pre,  rankers[[m]], m, "Pre-ComBat"),
+      ranking_to_pca(gene_expr_post, rankers[[m]], m, "Post-ComBat")
+    )
+  })
+) |>
+  mutate(
+    stage  = factor(stage,  levels = c("Pre-ComBat", "Post-ComBat")),
+    method = factor(method,
+                    levels = c("variance", "t_test", "limma", "lasso"),
+                    labels = c("Variance", "T-test", "Limma", "Lasso"))
+  )
+
+ggplot(pca_per_method_df, aes(PC1, PC2, colour = study, shape = treatment_phase)) +
+  geom_point(size = 2.5, alpha = 0.85) +
+  facet_grid(method ~ stage, scales = "free") +
+  labs(
+    title    = paste0("PCA on top ", pca_top_n, " features per selection method"),
+    x = "PC1", y = "PC2",
+    colour = "Study", shape = "Treatment phase"
+  ) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+```
+
+## Nested LOOCV with Mixed Effects Model
+
+For each held out sample, the ranking is recomputed on the remaining n-1 samples, the top n genes are taken from that fold's ranking, the signature score is built using training scaling parameters, then a glmer is fit on training and used to score the held out sample.
+
+```{r}
+#| label: nested-loocv
+
+set.seed(1)
+
+predictions_nested <- map_dfr(names(rankers), function(method) {
+  map_dfr(seq_len(nrow(response_metadata)), function(i) {
+    train_ids  <- response_metadata$sample_id[-i]
+    test_id    <- response_metadata$sample_id[i]
+    train_meta <- response_metadata[-i, ]
+    test_meta  <- response_metadata[i, ]
+    train_expr <- response_gene_expr[, train_ids, drop = FALSE]
+    train_expr <- train_expr[apply(train_expr, 1, var) > 0, , drop = FALSE]
+
+    ranking <- rankers[[method]](train_expr, train_meta)
+    
+    map_dfr(feature_counts, function(top_n) {
+      selected   <- head(ranking, top_n)
+      train_sub  <- train_expr[selected, , drop = FALSE]
+      gene_means <- rowMeans(train_sub)
+      gene_sds   <- apply(train_sub, 1, sd)
+      train_scaled <- (train_sub - gene_means) / gene_sds
+      test_scaled  <- (response_gene_expr[selected, test_id] - gene_means) / gene_sds
+      train_model <- train_meta |> mutate(signature_score = colMeans(train_scaled))
+      test_model  <- test_meta  |> mutate(signature_score = mean(test_scaled))
+      
+      fit <- tryCatch(
+        suppressWarnings(suppressMessages(
+          glmer(response_binary ~ signature_score + (1 | batch),
+                data = train_model, family = binomial(link = "logit"),
+                nAGQ = 0, control = glmerControl(optimizer = "bobyqa"))
+        )),
+        error = function(e) NULL
+      )
+      
+      pred_prob <- if (is.null(fit)) NA_real_ else
+        as.numeric(predict(fit, newdata = test_model,
+                           type = "response", re.form = NA))
+      
+      tibble(
+        method     = method,
+        top_n      = top_n,
+        sample_id  = test_id,
+        true_label = as.character(test_meta$response_group),
+        pred_prob  = pred_prob,
+        pred_label = if_else(is.na(pred_prob), NA_character_,
+                             if_else(pred_prob >= 0.5, "Responder", "Non-responder"))
+      )
+    })
+  })
+})
+```
+
+## Performance Metrics
+
+```{r}
+#| label: performance-metrics
+compute_metrics <- function(predictions) {
+  roc_obj <- roc(
+    predictions$true_label, predictions$pred_prob,
+    levels = c("Non-responder", "Responder"),
+    quiet = TRUE
+  )
+  
+  best_coords <- coords(roc_obj, "best",
+                        ret = c("sensitivity", "specificity"),
+                        best.method = "youden")
+  
+  tibble(
+    auc         = as.numeric(auc(roc_obj)),
+    accuracy    = mean(predictions$true_label == predictions$pred_label),
+    sensitivity = best_coords$sensitivity,
+    specificity = best_coords$specificity
+  )
+}
+
+performance_results <- predictions_nested |>
+  filter(!is.na(pred_prob)) |>
+  group_by(method, top_n) |>
+  group_modify(~ compute_metrics(.x)) |>
+  ungroup()
+
+paged_table(performance_results)
+```
+
+## Performance Boxplots
+
+```{r}
+#| label: performance-boxplots
+#| fig-width: 10
+#| fig-height: 10
+
+performance_long <- performance_results |>
+  pivot_longer(
+    cols      = c(auc, accuracy, sensitivity, specificity),
+    names_to  = "metric",
+    values_to = "value"
+  ) |>
+  mutate(
+    metric = factor(metric,
+                    levels = c("auc", "accuracy", "sensitivity", "specificity"),
+                    labels = c("AUC", "Accuracy", "Sensitivity", "Specificity")),
+    method = factor(method,
+                    levels = c("variance", "t_test", "limma", "lasso"),
+                    labels = c("Variance", "T-test", "Limma", "Lasso")),
+    top_n  = factor(top_n)
+  )
+
+ggplot(performance_long, aes(x = top_n, y = value, fill = method)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7, alpha = 0.85) +
+  geom_hline(yintercept = 0.5, linetype = "dashed", colour = "grey45") +
+  facet_wrap(~ metric, scales = "free_y", ncol = 2) +
+  scale_fill_manual(values = c(
+    "Variance" = "#e3f526",
+    "T-test"   = "#2a9d85",
+    "Limma"    = "#ff5e33",
+    "Lasso"    = "#15196c"
+  )) +
+  labs(
+    title    = "Nested-LOOCV performance across feature counts",
+    subtitle = "Feature selection re-run inside each fold (chance level 0.5)",
+    x        = "Number of features",
+    y        = "Value",
+    fill     = "Method"
+  ) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+ggplot(
+  performance_results |> mutate(method = factor(method), top_n = factor(top_n)),
+  aes(x = method, y = auc, fill = method)
+) +
+  geom_boxplot(alpha = 0.85, outlier.shape = NA) +
+  geom_jitter(aes(colour = top_n), width = 0.15, size = 2.5) +
+  geom_hline(yintercept = 0.5, linetype = "dashed", colour = "grey45") +
+  scale_fill_manual(values = c(
+    "variance" = "#e3f526",
+    "t_test"   = "#2a9d8f",
+    "limma"    = "#F4A261",
+    "lasso"    = "#6A4C93"
+  )) +
+  labs(
+    title    = "AUC distribution by feature selection method (nested LOOCV)",
+    subtitle = "Dashed line shows chance level",
+    x        = "Feature selection method",
+    y        = "AUC",
+    fill     = "Method",
+    colour   = "Feature count"
+  ) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+```

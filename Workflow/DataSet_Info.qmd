@@ -1,0 +1,213 @@
+---
+title: "DATA3888-Biomed22 Dataset Information"
+format:
+  html:
+    code-fold: true
+    smooth-scroll: true
+    toc: true
+    toc-depth: 3
+    theme: minty
+    highlight-style: github
+    df-print: paged
+    number-sections: true
+editor: visual
+execute:
+  echo: true
+  warning: false
+  message: false
+  error: false
+---
+
+## Aim
+
+This notebook records the basic structure of the GEO datasets used in the regular and grouped EDA pipelines. It follows the workshop-style `GEOquery` and `limma` workflow for GEO `ExpressionSet` objects.
+
+The regular pipeline uses four GPL570 alopecia-related datasets: GSE80342, GSE68801, GSE45512, and GSE58573. For all four datasets, this page reports the dimensions of the phenotype metadata table and the expression matrix. The grouped ruxolitinib pipeline uses only GSE80342 and GSE58573, so detailed column-name listings and phenotype table heads are shown only for those two datasets.
+
+```{r}
+#| label: setup-load-data
+#| message: false
+#| warning: false
+
+library(GEOquery)
+library(limma)
+library(tidyverse)
+library(rmarkdown)
+library(htmltools)
+
+regular_dataset_ids <- c("GSE80342", "GSE68801", "GSE45512", "GSE58573")
+grouped_dataset_ids <- c("GSE80342", "GSE58573")
+
+project_root <- if (dir.exists("Archive")) {
+  "."
+} else if (dir.exists(file.path("..", "Archive"))) {
+  ".."
+} else {
+  "."
+}
+
+candidate_cache_dirs <- c(
+  file.path(project_root, "rds_cache"),
+  file.path(project_root, "Archive", "OLD_EDA_Pipeline", "rds_cache"),
+  file.path(project_root, "DATA3888_Biomed22", "EDA_Pipeline", "rds_cache")
+)
+
+cache_dir <- candidate_cache_dirs[dir.exists(candidate_cache_dirs)][1]
+
+if (is.na(cache_dir)) {
+  cache_dir <- file.path(project_root, "rds_cache")
+  dir.create(cache_dir)
+}
+
+load_gse_object <- function(dataset_id) {
+  rds_path <- file.path(cache_dir, paste0(dataset_id, ".rds"))
+
+  if (file.exists(rds_path)) {
+    message("Loading cached RDS file for ", dataset_id)
+    readRDS(rds_path)
+  } else {
+    message("Downloading ", dataset_id, " from GEO and saving RDS cache")
+    gse_list <- getGEO(dataset_id, GSEMatrix = TRUE)
+    gse_object <- gse_list[[1]]
+    saveRDS(gse_object, rds_path)
+    gse_object
+  }
+}
+
+gse_objects <- list()
+
+for (dataset_id in regular_dataset_ids) {
+  gse_objects[[dataset_id]] <- load_gse_object(dataset_id)
+}
+
+pheno_objects <- lapply(gse_objects, pData)
+expr_objects <- lapply(gse_objects, exprs)
+```
+
+## Regular Pipeline Dataset Dimensions
+
+The table below gives the dimensionality needed for the regular four-dataset EDA pipeline. Phenotype rows correspond to samples, and expression matrix columns correspond to samples.
+
+```{r}
+#| label: regular-dataset-dimensions
+
+make_dimension_table <- function(dataset_id, gse_object) {
+  pheno_data <- pData(gse_object)
+  expr_mat <- exprs(gse_object)
+
+  tibble(
+    Dataset = dataset_id,
+    Object = c("Phenotype table", "Expression matrix"),
+    Rows = c(nrow(pheno_data), nrow(expr_mat)),
+    Columns = c(ncol(pheno_data), ncol(expr_mat))
+  )
+}
+
+dimension_tables <- list()
+
+for (dataset_id in regular_dataset_ids) {
+  dimension_tables[[dataset_id]] <- make_dimension_table(
+    dataset_id,
+    gse_objects[[dataset_id]]
+  )
+}
+
+paged_table(bind_rows(dimension_tables))
+```
+
+## Grouped Pipeline Dataset Column Names
+
+The grouped ruxolitinib pipeline includes only GSE80342 and GSE58573. For these datasets, the following tables list the expression matrix column names, which are the sample identifiers in the GEO expression table, and the phenotype table column names.
+
+```{r}
+#| label: grouped-expression-column-names
+
+make_expression_column_table <- function(dataset_id, expr_mat) {
+  tibble(
+    Dataset = dataset_id,
+    Column_Index = seq_along(colnames(expr_mat)),
+    Expression_Column = colnames(expr_mat)
+  )
+}
+
+expression_column_tables <- list()
+
+for (dataset_id in grouped_dataset_ids) {
+  expression_column_tables[[dataset_id]] <- make_expression_column_table(
+    dataset_id,
+    expr_objects[[dataset_id]]
+  )
+}
+
+paged_table(bind_rows(expression_column_tables))
+```
+
+```{r}
+#| label: grouped-pheno-column-names
+
+make_pheno_column_table <- function(dataset_id, pheno_data) {
+  tibble(
+    Dataset = dataset_id,
+    Column_Index = seq_along(colnames(pheno_data)),
+    Phenotype_Column = colnames(pheno_data)
+  )
+}
+
+pheno_column_tables <- list()
+
+for (dataset_id in grouped_dataset_ids) {
+  pheno_column_tables[[dataset_id]] <- make_pheno_column_table(
+    dataset_id,
+    pheno_objects[[dataset_id]]
+  )
+}
+
+paged_table(bind_rows(pheno_column_tables))
+```
+
+## Grouped Pipeline Phenotype Table Heads
+
+The phenotype tables and phenotype table heads below are restricted to the two datasets used in the grouped pipeline. Row names are retained as `sample_id` so they can be matched back to expression matrix columns.
+
+```{r}
+#| label: grouped-pheno-tables
+
+make_pheno_table <- function(dataset_id, pheno_data) {
+  pheno_data |>
+    as_tibble(rownames = "sample_id") |>
+    mutate(Dataset = dataset_id, .before = 1)
+}
+
+pheno_tables <- list()
+
+for (dataset_id in grouped_dataset_ids) {
+  pheno_tables[[dataset_id]] <- make_pheno_table(
+    dataset_id,
+    pheno_objects[[dataset_id]]
+  )
+}
+
+paged_table(bind_rows(pheno_tables))
+```
+
+```{r}
+#| label: grouped-pheno-heads
+
+make_pheno_head <- function(dataset_id, pheno_data, n_rows = 6) {
+  pheno_data |>
+    as_tibble(rownames = "sample_id") |>
+    slice_head(n = n_rows) |>
+    mutate(Dataset = dataset_id, .before = 1)
+}
+
+pheno_head_tables <- list()
+
+for (dataset_id in grouped_dataset_ids) {
+  pheno_head_tables[[dataset_id]] <- make_pheno_head(
+    dataset_id,
+    pheno_objects[[dataset_id]]
+  )
+}
+
+paged_table(bind_rows(pheno_head_tables))
+```

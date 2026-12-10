@@ -1,0 +1,1411 @@
+---
+title: "DATA3888-Biomed22 Ruxolitinib Response Workflow"
+format:
+  html:
+    code-fold: true
+    smooth-scroll: true
+    toc: true
+    toc-depth: 3
+    theme: minty
+    highlight-style: github
+    df-print: paged
+    number-sections: true
+editor: visual
+execute:
+  echo: true
+  cache: true
+  warning: false
+  message: false
+  error: false
+---
+
+This workflow documents the full analysis path from GEO data loading through metadata harmonisation, ComBat correction, feature selection, nested LOOCV mixed-effects modelling, and final AUC visualisation. Each section builds the object needed by the next section so the analysis can be rerun reproducibly from raw GEO objects to model-performance summaries.
+
+## Setup
+
+This section loads the required R packages, defines the two GEO datasets used in the workflow, and creates a small local cache helper so GEO objects do not need to be downloaded on every render. The objects loaded here provide the expression matrices and phenotype metadata used throughout the rest of the analysis.
+
+```{r}
+#| label: setup-load-ruxolitinib
+#| cache: false
+
+knitr::opts_chunk$set(autodep = TRUE)
+
+library(GEOquery)
+library(limma)
+library(glmnet)
+library(tidyverse)
+library(rmarkdown)
+library(htmltools)
+library(stats)
+library(sva)
+library(lme4)
+library(pROC)
+library(patchwork)
+
+# Code: Define the GEO study IDs used in this workflow.
+# Does: Stores the two ruxolitinib alopecia areata datasets that share the GPL570 platform.
+rux_study_ids <- c("GSE80342", "GSE58573")
+
+# Code: Find the project root from the current render location.
+# Does: Sets project_root so file paths work from either the workflow folder or the repository root.
+project_root <- if (dir.exists("Archive")) {
+  "."
+} else if (dir.exists(file.path("..", "Archive"))) {
+  ".."
+} else {
+  "."
+}
+
+# Code: List possible cache folders for downloaded GEO objects.
+# Does: Gives the workflow several known locations to search before downloading data again.
+candidate_cache_dirs <- c(
+  file.path(project_root, "rds_cache"),
+  file.path(project_root, "Archive", "OLD_EDA_Pipeline", "rds_cache"),
+  file.path(project_root, "DATA3888_Biomed22", "EDA_Pipeline", "rds_cache")
+)
+
+# Code: Select the first existing cache directory.
+# Does: Stores the cache path in cache_dir for reading and writing .rds files.
+cache_dir <- candidate_cache_dirs[dir.exists(candidate_cache_dirs)][1]
+
+# Code: Create a default cache folder when none already exists.
+# Does: Ensures cache_dir points to a usable folder before GEO data are loaded.
+if (is.na(cache_dir)) {
+  cache_dir <- file.path(project_root, "rds_cache")
+  dir.create(cache_dir)
+}
+
+# Code: Define a helper that loads one GEO dataset.
+# Does: Reads a cached .rds when available, otherwise downloads the GEO object and saves it.
+load_gse_object <- function(dataset_id) {
+  rds_path <- file.path(cache_dir, paste0(dataset_id, ".rds"))
+
+  if (file.exists(rds_path)) {
+    readRDS(rds_path)
+  } else {
+    gse_list <- getGEO(dataset_id, GSEMatrix = TRUE)
+    gse_object <- gse_list[[1]]
+    saveRDS(gse_object, rds_path)
+    gse_object
+  }
+}
+
+# Code: Load GEO objects for all selected studies.
+# Does: Creates named lists of ExpressionSet objects, expression matrices, and phenotype tables.
+gse_objects <- set_names(lapply(rux_study_ids, load_gse_object), rux_study_ids)
+expr_objects <- lapply(gse_objects, exprs)
+pheno_objects <- lapply(gse_objects, pData)
+```
+
+## EDA
+
+The exploratory data analysis begins by harmonising metadata from **GSE80342** and **GSE58573** into a shared structure. This makes the two studies comparable by using consistent fields for disease status, treatment phase, week, response group, patient ID, and modelling role.
+
+```{r}
+#| label: harmonise-metadata
+
+# Code: Define a safe phenotype-column accessor.
+# Does: Returns the requested pData column or an NA vector when that column is absent.
+get_pheno_col <- function(pheno_data, col_name) {
+  if (col_name %in% colnames(pheno_data)) {
+    as.character(pheno_data[[col_name]])
+  } else {
+    rep(NA_character_, nrow(pheno_data))
+  }
+}
+
+# Code: Define a parser for GSE58573 patient labels.
+# Does: Extracts patient/control IDs from the title text because this study does not store them separately.
+parse_gse58573_patient <- function(title) {
+  case_when(
+    str_detect(title, "Patient 1") ~ "P1",
+    str_detect(title, "Patient 2") ~ "P2",
+    str_detect(title, "Control subject 1") ~ "NC1",
+    str_detect(title, "Control subject 2") ~ "NC2",
+    str_detect(title, "Control subject 3") ~ "NC3",
+    TRUE ~ NA_character_
+  )
+}
+
+# Code: Define the metadata harmonisation function.
+# Does: Converts each study's phenotype table into shared variables such as patient_id, week, treatment_phase, and model_role.
+make_ruxolitinib_metadata <- function(dataset_id, pheno_data) {
+  if (dataset_id == "GSE80342") {
+    week_raw <- get_pheno_col(pheno_data, "week:ch1")
+    response_raw <- get_pheno_col(pheno_data, "response:ch1")
+
+    metadata <- tibble(
+      study = dataset_id,
+      sample_id = rownames(pheno_data),
+      title = get_pheno_col(pheno_data, "title"),
+      patient_id = get_pheno_col(pheno_data, "patientid:ch1"),
+      week = suppressWarnings(as.numeric(if_else(week_raw == "N", NA_character_, week_raw))),
+      disease_status = if_else(response_raw == "NC", "normal", "alopecia areata"),
+      treatment = if_else(response_raw == "NC", "none", "ruxolitinib"),
+      response_group = case_when(
+        response_raw == "R" ~ "Responder",
+        response_raw == "NR" ~ "Non-responder",
+        response_raw == "NC" ~ "Healthy control",
+        TRUE ~ "Unlabelled"
+      ),
+      batch = paste("RNA batch", get_pheno_col(pheno_data, "rnabatch:ch1"))
+    )
+  } else {
+    title <- get_pheno_col(pheno_data, "title")
+    disease <- get_pheno_col(pheno_data, "disease:ch1")
+    treatment <- recode(
+      get_pheno_col(pheno_data, "treatment:ch1"),
+      ruxolinitib = "ruxolitinib"
+    )
+
+    metadata <- tibble(
+      study = dataset_id,
+      sample_id = rownames(pheno_data),
+      title = title,
+      patient_id = parse_gse58573_patient(title),
+      week = suppressWarnings(as.numeric(get_pheno_col(pheno_data, "weeks of treatment:ch1"))),
+      disease_status = disease,
+      treatment = treatment,
+      response_group = if_else(disease == "normal", "Healthy control", "Unlabelled treated"),
+      batch = "GSE58573 batch not labelled"
+    )
+  }
+
+  metadata |>
+    mutate(
+      treatment_phase = case_when(
+        disease_status == "normal" ~ "Healthy control",
+        treatment == "ruxolitinib" & week == 0 ~ "Baseline AA",
+        treatment == "ruxolitinib" & week > 0 ~ "Post-ruxolitinib AA",
+        TRUE ~ "Other"
+      ),
+      week_group = if_else(is.na(week), "Control", paste0("Week ", week)),
+      patient_study_id = paste(study, patient_id, sep = "_"),
+      model_role = case_when(
+        study == "GSE80342" &
+          treatment_phase == "Baseline AA" &
+          response_group %in% c("Responder", "Non-responder") ~
+          "Labelled baseline candidate",
+        study == "GSE80342" & treatment_phase == "Post-ruxolitinib AA" ~
+          "Labelled treatment trajectory",
+        study == "GSE58573" & treatment_phase == "Baseline AA" ~
+          "Unlabelled baseline check",
+        study == "GSE58573" & treatment_phase == "Post-ruxolitinib AA" ~
+          "Unlabelled treatment check",
+        treatment_phase == "Healthy control" ~ "Healthy control reference",
+        TRUE ~ "Other"
+      )
+    )
+}
+
+# Code: Build one metadata table across both studies.
+# Does: Applies make_ruxolitinib_metadata to each dataset and stacks the results into rux_metadata.
+rux_metadata <- bind_rows(
+  lapply(rux_study_ids, function(dataset_id) {
+    make_ruxolitinib_metadata(dataset_id, pheno_objects[[dataset_id]])
+  })
+)
+
+# Code: Display sample counts by key metadata fields.
+# Does: Checks how samples are distributed across study, treatment phase, week, response group, and model role.
+paged_table(
+  rux_metadata |>
+    count(study, treatment_phase, week_group, response_group, model_role, name = "Samples")
+)
+```
+
+After metadata harmonisation, the workflow keeps only probes shared by both datasets and combines the expression matrices by sample. This creates one expression matrix with matching metadata rows, which is required before batch correction and downstream feature selection.
+
+```{r}
+#| label: combine-common-probes
+
+# Code: Identify probes shared by every expression matrix.
+# Does: Keeps only common GPL570 probes so the two studies can be combined consistently.
+common_probes <- Reduce(intersect, lapply(expr_objects, rownames))
+
+# Code: Combine the expression matrices by sample column.
+# Does: Builds combined_expr using the common probes and all samples from the selected studies.
+combined_expr <- do.call(
+  cbind,
+  lapply(rux_study_ids, function(dataset_id) {
+    expr_objects[[dataset_id]][common_probes, , drop = FALSE]
+  })
+)
+
+# Code: Reorder metadata to match the combined expression matrix.
+# Does: Ensures each row of rux_metadata corresponds exactly to the same sample column in combined_expr.
+rux_metadata <- rux_metadata |>
+  filter(sample_id %in% colnames(combined_expr)) |>
+  arrange(match(sample_id, colnames(combined_expr)))
+
+# Code: Verify metadata and expression sample order.
+# Does: Stops the workflow if sample_id values do not exactly match combined_expr column names.
+stopifnot(identical(rux_metadata$sample_id, colnames(combined_expr)))
+
+# Code: Display the combined dataset size summary.
+# Does: Reports shared probe count and sample counts from each source study.
+paged_table(
+  tibble(
+    Common_GPL570_Probes = nrow(combined_expr),
+    Combined_Samples = ncol(combined_expr),
+    GSE80342_Samples = ncol(expr_objects[["GSE80342"]]),
+    GSE58573_Samples = ncol(expr_objects[["GSE58573"]])
+  )
+)
+```
+
+The next check summarises which samples are available for modelling and validation. The supervised model uses labelled baseline samples from **GSE80342**, while paired week 0 to week 12 samples are retained for later trajectory checks.
+
+```{r}
+#| label: calculator-sample-size
+
+# Code: Select all baseline alopecia areata samples.
+# Does: Creates baseline_treated for counting candidate pre-treatment samples.
+baseline_treated <- rux_metadata |>
+  filter(treatment_phase == "Baseline AA")
+
+# Code: Select labelled GSE80342 baseline samples.
+# Does: Creates labelled_baseline with responder and non-responder samples used for response analysis.
+labelled_baseline <- baseline_treated |>
+  filter(study == "GSE80342", response_group %in% c("Responder", "Non-responder"))
+
+# Code: Find patients with both week 0 and week 12 treated samples.
+# Does: Builds paired_week12 so longitudinal baseline-to-week-12 availability can be counted.
+paired_week12 <- rux_metadata |>
+  filter(treatment == "ruxolitinib", disease_status == "alopecia areata", week %in% c(0, 12)) |>
+  group_by(study, patient_id, patient_study_id) |>
+  filter(n_distinct(week) == 2) |>
+  summarise(
+    baseline_sample = sample_id[week == 0][1],
+    week12_sample = sample_id[week == 12][1],
+    response_group = response_group[week == 0][1],
+    .groups = "drop"
+  )
+
+# Code: Display the response-calculator sample size summary.
+# Does: Reports labelled baselines, responder balance, unlabelled baselines, and paired week-12 patients.
+paged_table(
+  tibble(
+    Quantity = c(
+      "Labelled baseline samples",
+      "Baseline responders",
+      "Baseline non-responders",
+      "Unlabelled GSE58573 baseline treated samples",
+      "Week 0 to week 12 paired treated patients"
+    ),
+    N = c(
+      nrow(labelled_baseline),
+      sum(labelled_baseline$response_group == "Responder"),
+      sum(labelled_baseline$response_group == "Non-responder"),
+      sum(baseline_treated$study == "GSE58573"),
+      nrow(paired_week12)
+    )
+  )
+)
+```
+
+The expression-distribution boxplots provide a quick quality check before correction. They show whether samples have broadly comparable expression ranges and help identify large study-level or sample-level differences before modelling.
+
+```{r}
+#| label: sex-by-response
+
+# Pull sex from GSE80342 pData and join to the labelled baseline cohort.
+labelled_baseline_sex <- labelled_baseline |>
+  mutate(sex = pData(gse_objects[["GSE80342"]])[sample_id, "gender:ch1"])
+
+# Counts of patients by sex and response group.
+sex_response_tab <- table(
+  sex      = labelled_baseline_sex$sex,
+  response = labelled_baseline_sex$response_group
+)
+
+sex_response_tab
+
+# Fisher's exact test of independence between sex and response.
+fisher.test(sex_response_tab)$p.value
+```
+
+```{r}
+#| label: old-eda-plots
+#| fig-width: 10
+#| fig-height: 6
+
+# Code: Define a helper for precomputed boxplot statistics.
+# Does: Calculates 5/25/50/75/95 percentiles per sample and joins them to metadata.
+make_boxplot_stats <- function(expr_mat, metadata) {
+  sample_quantiles <- apply(
+    expr_mat,
+    2,
+    quantile,
+    probs = c(0.05, 0.25, 0.5, 0.75, 0.95),
+    na.rm = TRUE
+  )
+
+  as_tibble(t(sample_quantiles), rownames = "sample_id") |>
+    rename(
+      ymin = `5%`,
+      lower = `25%`,
+      middle = `50%`,
+      upper = `75%`,
+      ymax = `95%`
+    ) |>
+    left_join(metadata, by = "sample_id")
+}
+
+# Code: Compute distribution summaries for all combined samples.
+# Does: Creates boxplot_stats from combined_expr so sample-level expression ranges can be plotted.
+boxplot_stats <- make_boxplot_stats(combined_expr, rux_metadata)
+
+# Code: Plot expression distributions across samples.
+# Does: Shows whether sample expression scales look comparable across studies and treatment phases.
+ggplot(
+  boxplot_stats,
+  aes(
+    x = reorder(sample_id, middle),
+    ymin = ymin,
+    lower = lower,
+    middle = middle,
+    upper = upper,
+    ymax = ymax,
+    fill = treatment_phase
+  )
+) +
+  geom_boxplot(stat = "identity", width = 0.65, outlier.shape = NA) +
+  facet_wrap(~ study, scales = "free_x") +
+  labs(x = "Samples", y = "Expression", fill = "Treatment phase") +
+  theme_bw() +
+  theme(
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    legend.position = "bottom"
+  )
+```
+
+## Batch Effect Correction
+
+Because the analysis combines two GEO studies, ComBat is used to reduce study-level technical variation while preserving treatment-status structure. The uncorrected and corrected expression matrices are both retained so the effect of correction can be checked later with PCA.
+
+```{r}
+#| label: combat-batch-correction
+
+# ComBat: study = batch. The `mod` design preserves treatment_status signal so batch adjustment does not regress out real biology.
+
+rux_sample_labels <- tibble(
+  sample_id = colnames(combined_expr),
+  dataset = rep(rux_study_ids, times = sapply(expr_objects, ncol))
+) |>
+  left_join(rux_metadata |> select(sample_id, treatment_phase), by = "sample_id") |>
+  mutate(treatment_status = case_when(
+    treatment_phase == "Healthy control" ~ "healthy",
+    treatment_phase == "Baseline AA" ~ "AA_baseline",
+    treatment_phase == "Post-ruxolitinib AA" ~ "AA_post_treatment",
+    TRUE ~ "AA_baseline"
+  ))
+
+bio_model_rux <- model.matrix(~ treatment_status, data = rux_sample_labels)
+
+# Keep an uncorrected copy for the pre/post-ComBat PCA below.
+combined_expr_pre_combat <- combined_expr
+
+combined_expr <- suppressMessages(suppressWarnings(
+  ComBat(dat = combined_expr, batch = rux_sample_labels$dataset, mod = bio_model_rux)
+))
+```
+
+## Feature Selection
+
+Feature selection is restricted to the labelled baseline **GSE80342** samples, because these are the only samples with responder/non-responder labels. Probe-level expression is collapsed to gene-level expression before ranking, giving each candidate feature a gene symbol for interpretation.
+
+```{r}
+#| label: labelled-baseline-matrix
+
+# Code: Define the feature-count cutoffs to test.
+# Does: Stores the top-N gene set sizes used by each feature-selection method.
+feature_counts <- c(2, 4, 8, 12, 16, 20)
+
+# Code: Store labelled baseline sample IDs.
+# Does: Creates labelled_samples for subsetting expression data to response-labelled baseline patients.
+labelled_samples <- labelled_baseline$sample_id
+
+# Code: Build response metadata for labelled baseline samples.
+# Does: Sets Non-responder as the reference group and creates response_binary for classifier-style methods.
+response_metadata <- labelled_baseline |>
+  transmute(
+    sample_id,
+    patient_id,
+    batch,
+    response_group = factor(response_group, levels = c("Non-responder", "Responder")),
+    response_binary = if_else(response_group == "Responder", 1, 0)
+  )
+
+# Code: Create the labelled baseline probe-expression matrix.
+# Does: Keeps only complete, variable probes because all-NA or constant probes break ranking methods.
+response_probe_expr <- combined_expr[, labelled_samples, drop = FALSE]
+response_probe_expr <- response_probe_expr[complete.cases(response_probe_expr), , drop = FALSE]
+response_probe_expr <- response_probe_expr[apply(response_probe_expr, 1, var) > 0, , drop = FALSE]
+
+# Code: Extract probe annotation from the GSE80342 platform data.
+# Does: Creates feature_data with clean gene symbols and titles, treating blank and "---" symbols as missing.
+feature_data <- fData(gse_objects[["GSE80342"]]) |>
+  as_tibble(rownames = "probe_id") |>
+  transmute(
+    probe_id,
+    gene_symbol = str_squish(`Gene Symbol`),
+    gene_title = str_squish(`Gene Title`)
+  ) |>
+  mutate(
+    gene_symbol = na_if(gene_symbol, ""),
+    gene_symbol = na_if(gene_symbol, "---")
+  )
+
+# Code: Build a probe-to-gene lookup table.
+# Does: Splits multi-gene probe annotations so each probe-gene link has its own row.
+probe_gene_map <- feature_data |>
+  filter(probe_id %in% rownames(response_probe_expr), !is.na(gene_symbol)) |>
+  separate_rows(gene_symbol, sep = " /// ") |>
+  mutate(gene_symbol = str_squish(gene_symbol)) |>
+  filter(gene_symbol != "") |>
+  distinct(probe_id, gene_symbol)
+
+# Code: Summarise how probes map onto genes.
+# Does: Stores probe counts and probe IDs per gene for later feature-ranking tables.
+gene_probe_summary <- probe_gene_map |>
+  group_by(gene_symbol) |>
+  summarise(
+    probe_count = n_distinct(probe_id),
+    probes = paste(sort(unique(probe_id)), collapse = "; "),
+    .groups = "drop"
+  )
+
+# Code: Collapse probe-level expression to gene-level expression.
+# Does: Uses the median across probes for each gene to reduce the effect of outlier probes.
+response_gene_tbl <- response_probe_expr |>
+  as.data.frame(check.names = FALSE) |>
+  rownames_to_column("probe_id") |>
+  inner_join(probe_gene_map, by = "probe_id") |>
+  group_by(gene_symbol) |>
+  summarise(
+    across(all_of(labelled_samples), ~ median(.x, na.rm = TRUE)),
+    .groups = "drop"
+  )
+
+# Code: Convert the gene-expression table into a matrix.
+# Does: Creates response_gene_expr with gene symbols as row names and labelled samples as columns.
+response_gene_expr <- response_gene_tbl |>
+  select(all_of(labelled_samples)) |>
+  as.matrix()
+
+# Code: Clean the gene-expression matrix.
+# Does: Removes incomplete or constant genes that cannot support statistical feature ranking.
+rownames(response_gene_expr) <- response_gene_tbl$gene_symbol
+response_gene_expr <- response_gene_expr[complete.cases(response_gene_expr), , drop = FALSE]
+response_gene_expr <- response_gene_expr[apply(response_gene_expr, 1, var) > 0, , drop = FALSE]
+
+# Code: Verify response matrix sample order.
+# Does: Confirms response_gene_expr columns align with response_metadata sample IDs.
+stopifnot(identical(colnames(response_gene_expr), response_metadata$sample_id))
+
+# Code: Display the candidate feature summary.
+# Does: Reports labelled sample count, candidate probes/genes, and responder class balance.
+paged_table(
+  tibble(
+    Labelled_Samples = ncol(response_gene_expr),
+    Candidate_Probes = nrow(response_probe_expr),
+    Annotated_Probe_Gene_Links = nrow(probe_gene_map),
+    Candidate_Genes = nrow(response_gene_expr),
+    Responders = sum(response_metadata$response_group == "Responder"),
+    Non_Responders = sum(response_metadata$response_group == "Non-responder")
+  )
+)
+```
+
+### Shared Helpers
+
+These helper functions keep the four feature-selection methods comparable. They standardise ranking tables, extract the same top-N cutoffs for each method, and apply class weights so the responder/non-responder imbalance does not dominate model fitting.
+
+```{r}
+#| label: feature-selection-helpers
+
+# Code: Define a helper that labels selected top-N cutoffs.
+# Does: Returns which tested feature_counts include a gene at its current rank.
+format_selected_cutoffs <- function(rank, cutoffs = feature_counts) {
+  selected_cutoffs <- cutoffs[rank <= cutoffs]
+
+  if (length(selected_cutoffs) == 0) {
+    "Not in tested cutoffs"
+  } else {
+    paste0("Top ", selected_cutoffs, collapse = ", ")
+  }
+}
+
+# Code: Define a helper that standardises ranking tables.
+# Does: Adds method, rank, selected cutoffs, and probe annotation to each feature-selection result.
+annotate_feature_ranking <- function(ranking, method_name) {
+  ranking |>
+    mutate(
+      method = method_name,
+      rank = row_number(),
+      selected_cutoffs = map_chr(rank, format_selected_cutoffs)
+    ) |>
+    left_join(gene_probe_summary, by = "gene_symbol") |>
+    relocate(method, rank, gene_symbol, selected_cutoffs, probe_count)
+}
+
+# Code: Define a helper that extracts selected gene sets.
+# Does: Creates one selected feature vector for each top-N cutoff in feature_counts.
+make_selected_features <- function(ranking) {
+  set_names(feature_counts) |>
+    map(function(top_n) {
+      ranking |>
+        slice_head(n = min(top_n, nrow(ranking))) |>
+        pull(gene_symbol)
+    })
+}
+
+# Code: Define a helper for class-balanced weights.
+# Does: Gives responder and non-responder classes equal total weight despite class imbalance.
+make_class_weights <- function(response_group) {
+  response_group <- factor(response_group, levels = c("Non-responder", "Responder"))
+  class_counts <- table(response_group)
+  n_classes <- length(class_counts)
+  n_samples <- length(response_group)
+
+  as.numeric(n_samples / (n_classes * class_counts[as.character(response_group)]))
+}
+```
+
+### Variance
+
+This ranks genes by expression variability across the labelled baseline samples. It does not use the responder/non-responder labels.
+
+```{r}
+#| label: variance-feature-selection
+
+# Code: Rank genes by baseline expression variance.
+# Does: Creates an unsupervised ranking that ignores response labels and prioritises variable genes.
+variance_ranking <- tibble(
+  gene_symbol = rownames(response_gene_expr),
+  variance = apply(response_gene_expr, 1, var, na.rm = TRUE)
+) |>
+  arrange(desc(variance)) |>
+  annotate_feature_ranking("variance")
+
+# Code: Extract top-N variance-selected gene sets.
+# Does: Stores selected variance features for every cutoff in feature_counts.
+variance_selected_features <- make_selected_features(variance_ranking)
+
+# Code: Display the highest-ranked variance features.
+# Does: Shows the top genes, ranks, cutoffs, probe counts, variance values, and probe IDs.
+paged_table(
+  variance_ranking |>
+    select(method, rank, gene_symbol, selected_cutoffs, probe_count, variance, probes) |>
+    slice_head(n = 20)
+)
+```
+
+### T-Test
+
+This compares mean gene expression between baseline responders and non-responders one gene at a time.
+
+```{r}
+#| label: t-test-feature-selection
+
+# Code: Store response groups for t-test comparisons.
+# Does: Provides the responder/non-responder labels used to split expression values by gene.
+group <- response_metadata$response_group
+
+# Code: Rank genes with Welch t-tests.
+# Does: Tests each gene between responders and non-responders, then ranks by p-value and mean difference.
+t_test_ranking <- map_dfr(rownames(response_gene_expr), function(gene_symbol) {
+  values <- response_gene_expr[gene_symbol, ]
+
+  test_result <- try(
+    t.test(values[group == "Responder"], values[group == "Non-responder"]),
+    silent = TRUE
+  )
+
+  tibble(
+    gene_symbol = gene_symbol,
+    p_value = if (inherits(test_result, "try-error")) NA_real_ else test_result$p.value,
+    mean_difference = mean(values[group == "Responder"], na.rm = TRUE) -
+      mean(values[group == "Non-responder"], na.rm = TRUE),
+    score = -log10(p_value)
+  )
+}) |>
+  mutate(score = if_else(is.finite(score), score, NA_real_)) |>
+  arrange(p_value, desc(abs(mean_difference))) |>
+  annotate_feature_ranking("t_test")
+
+# Code: Extract top-N t-test selected gene sets.
+# Does: Stores selected t-test features for every cutoff in feature_counts.
+t_test_selected_features <- make_selected_features(t_test_ranking)
+
+# Code: Display the highest-ranked t-test features.
+# Does: Shows the top genes, ranks, cutoffs, mean differences, p-values, scores, and probe IDs.
+paged_table(
+  t_test_ranking |>
+    select(
+      method, rank, gene_symbol, selected_cutoffs, probe_count,
+      mean_difference, p_value, score, probes
+    ) |>
+    slice_head(n = 20)
+)
+```
+
+### Limma
+
+This fits a moderated linear model for each gene. It is the main differential-expression style ranking for this small labelled dataset.
+
+```{r}
+#| label: limma-feature-selection
+
+# Code: Build the limma design matrix.
+# Does: Encodes response_group so limma can estimate responder versus non-responder effects.
+design <- model.matrix(~ response_group, data = response_metadata)
+
+# Code: Fit moderated linear models for all genes.
+# Does: Uses lmFit and eBayes to estimate stable gene-wise response differences in a small cohort.
+fit <- lmFit(response_gene_expr, design)
+fit <- eBayes(fit)
+
+# Code: Rank genes from the limma model.
+# Does: Creates limma_ranking ordered by p-value with logFC, average expression, t-statistic, and score.
+limma_ranking <- topTable(
+  fit,
+  coef = "response_groupResponder",
+  number = Inf,
+  sort.by = "P"
+) |>
+  as_tibble(rownames = "gene_symbol") |>
+  transmute(
+    gene_symbol,
+    logFC,
+    AveExpr,
+    t,
+    p_value = P.Value,
+    adj_p_value = adj.P.Val,
+    score = -log10(P.Value)
+  ) |>
+  annotate_feature_ranking("limma")
+
+# Code: Extract top-N limma-selected gene sets.
+# Does: Stores selected limma features for every cutoff in feature_counts.
+limma_selected_features <- make_selected_features(limma_ranking)
+
+# Code: Display the highest-ranked limma features.
+# Does: Shows the top genes, ranks, cutoffs, limma statistics, scores, and probe IDs.
+paged_table(
+  limma_ranking |>
+    select(
+      method, rank, gene_symbol, selected_cutoffs, probe_count,
+      logFC, AveExpr, t, p_value, adj_p_value, score, probes
+    ) |>
+    slice_head(n = 20)
+)
+```
+
+### LASSO
+
+This fits a penalised logistic model for responder status. Genes that enter the LASSO path earlier are ranked higher.
+
+```{r}
+#| label: lasso-feature-selection
+
+# Code: Prepare the LASSO input matrix and response vector.
+# Does: Transposes gene expression to samples-by-genes in x and stores binary response labels in y.
+x <- t(response_gene_expr)
+y <- response_metadata$response_binary
+
+# Code: Fit a penalised logistic regression path.
+# Does: Uses LASSO with class weights to identify genes that help separate responders from non-responders.
+set.seed(3888)
+lasso_fit <- glmnet(
+  x = x,
+  y = y,
+  family = "binomial",
+  alpha = 1,
+  standardize = TRUE,
+  weights = make_class_weights(response_metadata$response_group)
+)
+
+# Code: Extract the LASSO coefficient path.
+# Does: Stores beta values across lambda settings so genes can be ranked by when they enter the model.
+beta_path <- as.matrix(lasso_fit$beta)
+
+# Code: Rank genes from the LASSO path.
+# Does: Prioritises genes selected by LASSO earliest and with larger maximum absolute coefficients.
+lasso_ranking <- tibble(
+  gene_symbol = rownames(beta_path),
+  first_nonzero_step = apply(beta_path != 0, 1, function(beta_nonzero) {
+    first_hit <- which(beta_nonzero)[1]
+    ifelse(is.na(first_hit), NA_integer_, first_hit)
+  }),
+  max_abs_coefficient = apply(abs(beta_path), 1, max),
+  selected_by_lasso = !is.na(first_nonzero_step),
+  score = if_else(
+    selected_by_lasso,
+    max(lasso_fit$lambda) - lasso_fit$lambda[first_nonzero_step] + max_abs_coefficient,
+    0
+  )
+) |>
+  arrange(
+    desc(selected_by_lasso),
+    first_nonzero_step,
+    desc(max_abs_coefficient)
+  ) |>
+  annotate_feature_ranking("lasso")
+
+# Code: Extract top-N LASSO-selected gene sets.
+# Does: Stores selected LASSO features for every cutoff in feature_counts.
+lasso_selected_features <- make_selected_features(lasso_ranking)
+
+# Code: Display the highest-ranked LASSO features.
+# Does: Shows the top genes, ranks, cutoffs, coefficient-entry details, scores, and probe IDs.
+paged_table(
+  lasso_ranking |>
+    select(
+      method, rank, gene_symbol, selected_cutoffs, probe_count,
+      first_nonzero_step, max_abs_coefficient, selected_by_lasso, score, probes
+    ) |>
+    slice_head(n = 20)
+)
+```
+
+### Selection Summary
+
+The ranked genes are combined into one summary grid so the selected feature sets can be inspected before modelling. This step is descriptive only; the final performance evaluation still re-runs feature selection inside each cross-validation fold to avoid leakage.
+
+```{r}
+#| label: feature-selection-summary
+
+# Code: Combine all feature-ranking tables into a named list.
+# Does: Stores variance, t-test, limma, and LASSO rankings for shared downstream summaries.
+feature_rankings <- list(
+  variance = variance_ranking,
+  t_test = t_test_ranking,
+  limma = limma_ranking,
+  lasso = lasso_ranking
+)
+
+# Code: Build the feature-selection grid.
+# Does: Creates one row per method and top-N cutoff, including selected genes and a preview string.
+feature_selection_grid <- crossing(
+  method = names(feature_rankings),
+  top_n = feature_counts
+) |>
+  mutate(
+    selected_features = map2(method, top_n, function(method, top_n) {
+      feature_rankings[[method]] |>
+        slice_head(n = min(top_n, nrow(feature_rankings[[method]]))) |>
+        pull(gene_symbol)
+    }),
+    n_selected = lengths(selected_features),
+    selected_gene_preview = map_chr(
+      selected_features,
+      ~ paste(head(.x, 10), collapse = ", ")
+    )
+  )
+
+# Code: Collect the top 20 genes from each method.
+# Does: Creates top_method_genes for comparing high-ranked features across selection approaches.
+top_method_genes <- bind_rows(feature_rankings) |>
+  filter(rank <= 20)
+
+# Code: Display selected genes for each method and cutoff.
+# Does: Shows top-N settings, selected feature counts, and a short gene preview.
+paged_table(
+  feature_selection_grid |>
+    select(method, top_n, n_selected, selected_gene_preview)
+)
+```
+
+```{r}
+#| label: top-feature-comparison
+
+# Code: Display top-ranked genes across all feature-selection methods.
+# Does: Compares each method's top features with ranks, cutoffs, probe counts, scores, and probe IDs.
+paged_table(
+  top_method_genes |>
+    select(method, rank, gene_symbol, selected_cutoffs, probe_count, score, probes)
+)
+```
+
+```{r}
+#| label: modelling-performance-scaffold
+#| eval: false
+
+# Scaffold only (eval: false). Real evaluation is the nested-LOOCV block below.
+
+make_signature_scores <- function(expr_mat, selected_features) {
+  selected_expr <- expr_mat[selected_features, , drop = FALSE]
+  rowMeans(scale(t(selected_expr)), na.rm = TRUE)
+}
+
+fit_mixed_effects_model <- function(scores, metadata) {
+  model_data <- metadata |>
+    mutate(signature_score = scores[sample_id])
+
+
+  model_data
+}
+
+evaluate_feature_set <- function(method, top_n, selected_features) {
+  scores <- make_signature_scores(response_gene_expr, selected_features)
+  model_object <- fit_mixed_effects_model(scores, response_metadata)
+
+  tibble(
+    method = method,
+    top_n = top_n,
+    metric = "TODO",
+    value = NA_real_
+  )
+}
+
+performance_results <- pmap_dfr(
+  feature_selection_grid,
+  function(method, top_n, selected_features, n_selected) {
+    evaluate_feature_set(method, top_n, selected_features)
+  }
+)
+
+ggplot(performance_results, aes(x = method, y = value, fill = method)) +
+  geom_boxplot(outlier.size = 0.6) +
+  facet_wrap(~ top_n) +
+  labs(x = "Feature-selection method", y = "Performance") +
+  theme_bw() +
+  theme(legend.position = "none")
+```
+
+## Mixed Effects Model
+
+This section prepares the response labels and model components for the final nested evaluation. The model uses a single signature score as the fixed effect and RNA extraction batch as a random intercept, allowing response probability to be estimated while accounting for batch variation.
+
+```{r}
+#| label: response-metadata-update
+
+# Re-derive labels directly from raw characteristics_ch1.8 as a defensive check.
+response_metadata <- labelled_baseline |>
+  transmute(
+    sample_id,
+    patient_id,
+    batch,
+    response_group = factor(
+      if_else(
+        str_detect(
+          pData(gse_objects[["GSE80342"]])[sample_id, "characteristics_ch1.8"],
+          "^R$|Responder|: R$"
+        ),
+        "Responder",
+        "Non-responder"
+      ),
+      levels = c("Non-responder", "Responder")
+    ),
+    response_binary = if_else(response_group == "Responder", 1L, 0L)
+  )
+
+# Verify the final responder/non-responder balance used by the model.
+response_metadata |> count(response_group)
+```
+
+### Fold-wise Feature Ranking
+
+These ranking functions mirror the four feature-selection methods above, but they are written as functions so each outer fold can recompute the ranking using only the training samples.
+
+```{r}
+#| label: nested-feature-rankers
+
+# Function form of the four rankers so each CV fold can re-rank using only its training samples (avoids selection bias leakage).
+
+rank_variance <- function(expr_mat, train_metadata) {
+  tibble(
+    gene_symbol = rownames(expr_mat),
+    variance = apply(expr_mat, 1, var, na.rm = TRUE)
+  ) |>
+    arrange(desc(variance)) |>
+    pull(gene_symbol)
+}
+
+rank_t_test <- function(expr_mat, train_metadata) {
+  group <- train_metadata$response_group
+
+  map_dfr(rownames(expr_mat), function(gene_symbol) {
+    values <- expr_mat[gene_symbol, ]
+    test_result <- try(
+      t.test(values[group == "Responder"], values[group == "Non-responder"]),
+      silent = TRUE
+    )
+
+    tibble(
+      gene_symbol = gene_symbol,
+      p_value = if (inherits(test_result, "try-error")) NA_real_ else test_result$p.value,
+      mean_difference = mean(values[group == "Responder"], na.rm = TRUE) -
+        mean(values[group == "Non-responder"], na.rm = TRUE)
+    )
+  }) |>
+    arrange(p_value, desc(abs(mean_difference))) |>
+    pull(gene_symbol)
+}
+
+rank_limma <- function(expr_mat, train_metadata) {
+  design <- model.matrix(~ response_group, data = train_metadata)
+  fit <- lmFit(expr_mat, design)
+  fit <- eBayes(fit)
+
+  topTable(
+    fit,
+    coef = "response_groupResponder",
+    number = Inf,
+    sort.by = "P"
+  ) |>
+    as_tibble(rownames = "gene_symbol") |>
+    pull(gene_symbol)
+}
+
+rank_lasso <- function(expr_mat, train_metadata) {
+  x <- t(expr_mat)
+  y <- train_metadata$response_binary
+
+  set.seed(3888)
+  # Reads class_weight from train_metadata (fold-specific weights).
+  lasso_fit <- glmnet(
+    x = x,
+    y = y,
+    family = "binomial",
+    alpha = 1,
+    standardize = TRUE,
+    weights = train_metadata$class_weight
+  )
+
+  beta_path <- as.matrix(lasso_fit$beta)
+
+  tibble(
+    gene_symbol = rownames(beta_path),
+    first_nonzero_step = apply(beta_path != 0, 1, function(beta_nonzero) {
+      first_hit <- which(beta_nonzero)[1]
+      ifelse(is.na(first_hit), NA_integer_, first_hit)
+    }),
+    max_abs_coefficient = apply(abs(beta_path), 1, max),
+    selected_by_lasso = !is.na(first_nonzero_step)
+  ) |>
+    arrange(
+      desc(selected_by_lasso),
+      first_nonzero_step,
+      desc(max_abs_coefficient)
+    ) |>
+    pull(gene_symbol)
+}
+
+rankers <- list(
+  variance = rank_variance,
+  t_test = rank_t_test,
+  limma = rank_limma,
+  lasso = rank_lasso
+)
+```
+
+## PCA Before vs After ComBat
+
+PCA on all common GPL570 probes, before and after ComBat correction. These plots sit outside the nested LOOCV loop and have no effect on the model evaluation below.
+
+```{r}
+#| label: pca-pre-post-combat
+#| fig-width: 12
+#| fig-height: 6
+
+# Diagnostic: post-ComBat study clusters should overlap and biology should drive PC1/PC2.
+
+run_full_pca <- function(expr_mat, stage_label) {
+  expr_mat <- expr_mat[complete.cases(expr_mat), , drop = FALSE]
+  expr_mat <- expr_mat[apply(expr_mat, 1, var) > 0, , drop = FALSE]
+
+  pca <- prcomp(t(expr_mat), center = TRUE, scale. = TRUE)
+  ve <- round(summary(pca)$importance[2, 1:2] * 100, 1)
+
+  as.data.frame(pca$x[, 1:2]) |>
+    rownames_to_column("sample_id") |>
+    left_join(rux_metadata, by = "sample_id") |>
+    mutate(
+      stage = stage_label,
+      ve_pc1 = ve[1],
+      ve_pc2 = ve[2]
+    )
+}
+
+pca_pre_post_df <- bind_rows(
+  run_full_pca(combined_expr_pre_combat, "Pre-ComBat"),
+  run_full_pca(combined_expr, "Post-ComBat")
+) |>
+  mutate(stage = factor(stage, levels = c("Pre-ComBat", "Post-ComBat")))
+
+pca_plots <- lapply(levels(pca_pre_post_df$stage), function(stage_label) {
+  panel_data <- pca_pre_post_df |> filter(stage == stage_label)
+
+  ggplot(panel_data, aes(PC1, PC2, colour = study, shape = treatment_phase)) +
+    geom_point(size = 2.4, alpha = 0.85) +
+    labs(
+      title = stage_label,
+      x = paste0("PC1 (", unique(panel_data$ve_pc1)[1], "%)"),
+      y = paste0("PC2 (", unique(panel_data$ve_pc2)[1], "%)"),
+      colour = "Study",
+      shape = "Treatment phase"
+    ) +
+    theme_bw(base_size = 10) +
+    theme(
+      plot.title = element_text(face = "bold"),
+      legend.position = "bottom"
+    )
+})
+
+wrap_plots(pca_plots, ncol = 2, guides = "collect") +
+  plot_annotation(title = "PCA on all common probes, before vs after ComBat") &
+  theme(legend.position = "bottom")
+```
+
+### Nested LOOCV
+
+For each held-out sample, feature ranking is recomputed from the remaining samples only. The selected genes, gene means, gene standard deviations, signature scores, class weights, and mixed-effects model are all learned inside that training fold before scoring the held-out sample.
+
+```{r}
+#| label: nested-loocv-mixed-effects-model
+
+# Nested LOOCV: re-rank features inside each training fold so the held-out sample never influences the gene shortlist (avoiding selection bias leakage).
+# Loops: methods x LOO folds x top-N cutoffs.
+
+set.seed(1)
+
+predictions_nested <- map_dfr(names(rankers), function(method) {
+  map_dfr(seq_len(nrow(response_metadata)), function(i) {
+    train_ids <- response_metadata$sample_id[-i]
+    test_id <- response_metadata$sample_id[i]
+
+    train_meta <- response_metadata[-i, ] |>
+      mutate(class_weight = make_class_weights(response_group))
+    test_meta <- response_metadata[i, ]
+
+    train_expr <- response_gene_expr[, train_ids, drop = FALSE]
+    train_expr <- train_expr[apply(train_expr, 1, var) > 0, , drop = FALSE]
+
+    ranking <- rankers[[method]](train_expr, train_meta)
+
+    map_dfr(feature_counts, function(top_n) {
+      selected <- head(ranking, top_n)
+      train_sub <- train_expr[selected, , drop = FALSE]
+
+      # Z-score using TRAINING-only stats (using the test sample would leak).
+      gene_means <- rowMeans(train_sub)
+      gene_sds <- apply(train_sub, 1, sd)
+
+      train_scaled <- (train_sub - gene_means) / gene_sds
+      test_scaled <- (response_gene_expr[selected, test_id] - gene_means) / gene_sds
+
+      # Mean z-scored expression across selected genes => single predictor.
+      train_model <- train_meta |>
+        mutate(signature_score = colMeans(train_scaled))
+      test_model <- test_meta |>
+        mutate(signature_score = mean(test_scaled))
+
+      # GLMM: fixed signature_score + random batch intercept.
+      # nAGQ = 0 / bobyqa for speed and robustness on this tiny cohort.
+      fit <- tryCatch(
+        suppressWarnings(suppressMessages(
+          glmer(
+            response_binary ~ signature_score + (1 | batch),
+            data = train_model,
+            family = binomial(link = "logit"),
+            weights = class_weight,
+            nAGQ = 0,
+            control = glmerControl(optimizer = "bobyqa")
+          )
+        )),
+        error = function(e) NULL
+      )
+
+      # re.form = NA: fixed effects only (test sample's batch may be unseen).
+      pred_prob <- if (is.null(fit)) {
+        NA_real_
+      } else {
+        as.numeric(predict(fit, newdata = test_model, type = "response", re.form = NA))
+      }
+
+      tibble(
+        method = method,
+        top_n = top_n,
+        sample_id = test_id,
+        true_label = as.character(test_meta$response_group),
+        pred_prob = pred_prob,
+        pred_label = if_else(
+          is.na(pred_prob),
+          NA_character_,
+          if_else(pred_prob >= 0.5, "Responder", "Non-responder")
+        )
+      )
+    })
+  })
+})
+```
+
+### Performance Metrics
+
+The nested predictions are summarised using threshold-independent and threshold-based metrics. AUC measures ranking performance across all probability cutoffs, while sensitivity, specificity, and the Youden J-statistic are calculated at the Youden-optimal threshold for each model configuration.
+
+```{r}
+#| label: nested-performance-metrics
+
+# AUC + sensitivity/specificity at the Youden-optimal threshold.
+compute_metrics <- function(predictions) {
+  if (nrow(predictions) < 2 || length(unique(predictions$true_label)) < 2) {
+    return(tibble(
+      auc = NA_real_,
+      accuracy = NA_real_,
+      sensitivity = NA_real_,
+      specificity = NA_real_,
+      youden_threshold = NA_real_,
+      j_stat = NA_real_,
+      roc_direction = NA_character_
+    ))
+  }
+
+  roc_obj <- roc(
+    predictions$true_label,
+    predictions$pred_prob,
+    levels = c("Non-responder", "Responder"),
+    quiet = TRUE
+  )
+
+  best_coords <- coords(
+    roc_obj,
+    "best",
+    ret = c("threshold", "sensitivity", "specificity"),
+    best.method = "youden"
+  )
+
+  tibble(
+    auc = as.numeric(auc(roc_obj)),
+    accuracy = mean(predictions$true_label == predictions$pred_label, na.rm = TRUE),
+    sensitivity = best_coords$sensitivity,
+    specificity = best_coords$specificity,
+    youden_threshold = best_coords$threshold,
+    j_stat = best_coords$sensitivity + best_coords$specificity - 1,
+    roc_direction = roc_obj$direction
+  )
+}
+
+performance_results <- predictions_nested |>
+  filter(!is.na(pred_prob)) |>
+  group_by(method, top_n) |>
+  group_modify(~ compute_metrics(.x)) |>
+  ungroup()
+
+paged_table(performance_results)
+```
+
+The AUC plot compares the distribution of nested-LOOCV AUC values across feature-selection methods. The shortlisted candidate models are labelled directly so the final model choice can be traced back to the performance summary.
+
+```{r}
+#| label: auc-performance-boxplot
+#| fig-width: 10
+#| fig-height: 5.4
+
+# AUC-only summary, jittered by top_n.
+auc_plot_data <- performance_results |>
+  mutate(
+    method = factor(
+      method,
+      levels = c("variance", "limma", "t_test", "lasso"),
+      labels = c("Variance", "Limma", "T-test", "Lasso")
+    ),
+    method_x = as.numeric(method),
+    top_n = factor(top_n)
+  )
+
+selected_auc_models <- auc_plot_data |>
+  filter(
+    (method == "Variance" & top_n %in% c("2", "8")) |
+      (method == "Limma" & top_n == "8")
+  ) |>
+  mutate(
+    label = paste(method, top_n),
+    label_x = case_when(
+      method == "Variance" & top_n == "8" ~ method_x - 0.34,
+      TRUE ~ method_x - 0.34
+    ),
+    label_y = case_when(
+      method == "Variance" & top_n == "2" ~ pmin(auc + 0.06, 1),
+      TRUE ~ pmin(auc + 0.04, 1)
+    )
+  )
+
+ggplot(auc_plot_data, aes(x = method_x, y = auc, fill = method, group = method)) +
+  stat_boxplot(geom = "errorbar", width = 0.2, linewidth = 0.8, colour = "grey30") +
+  geom_boxplot(alpha = 0.9, outlier.shape = NA, width = 0.2, colour = "grey25") +
+  geom_jitter(
+    aes(shape = top_n),
+    width = 0.05,
+    size = 2.45,
+    colour = "#242424",
+    fill = "white",
+    stroke = 0.75,
+    alpha = 0.95
+  ) +
+  geom_segment(
+    data = selected_auc_models,
+    aes(x = label_x + 0.05, y = label_y - 0.005, xend = method_x, yend = auc),
+    inherit.aes = FALSE,
+    linewidth = 0.28,
+    colour = "#006b55",
+    arrow = grid::arrow(length = grid::unit(0.07, "inches"), type = "closed")
+  ) +
+  geom_point(
+    data = selected_auc_models,
+    aes(x = method_x, y = auc, shape = top_n),
+    inherit.aes = FALSE,
+    size = 3.6,
+    stroke = 1,
+    fill = "#d9fff0",
+    colour = "#006b55"
+  ) +
+  geom_label(
+    data = selected_auc_models,
+    aes(x = label_x, y = label_y, label = label),
+    inherit.aes = FALSE,
+    label.size = 0.25,
+    label.padding = grid::unit(0.16, "lines"),
+    size = 3.2,
+    colour = "#005744",
+    fill = "white"
+  ) +
+  geom_hline(yintercept = 0.5, linetype = "dashed", colour = "grey45") +
+  scale_fill_manual(values = c(
+    "Variance" = "#8ee7c8",
+    "Limma" = "#26c99a",
+    "T-test" = "#d8d8d8",
+    "Lasso" = "#969696"
+  )) +
+  scale_shape_manual(values = c(
+    "2" = 21,
+    "4" = 24,
+    "8" = 22,
+    "12" = 23,
+    "16" = 25,
+    "20" = 4
+  )) +
+  guides(
+    shape = guide_legend(override.aes = list(
+      colour = "#242424",
+      fill = "white",
+      size = 2.45,
+      stroke = 0.75
+    ))
+  ) +
+  scale_x_continuous(
+    breaks = seq_along(levels(auc_plot_data$method)),
+    labels = levels(auc_plot_data$method),
+    limits = c(0.55, 4.35)
+  ) +
+  coord_flip(clip = "off") +
+  labs(
+    title = "AUC distribution by feature selection method (nested LOOCV)",
+    subtitle = "Dashed line shows chance level",
+    x = "Feature selection method",
+    y = "AUC",
+    fill = "Method",
+    shape = "Feature count"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "bottom",
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_blank(),
+    plot.title = element_text(face = "bold"),
+    axis.title = element_text(colour = "grey20"),
+    axis.text = element_text(colour = "grey20")
+  )
+```
+
+### External Trajectory Check
+
+GSE58573 has no R/NR labels so it cannot give an AUC/accuracy estimate. It contains 2 AA patients with paired week 0 / week 12 samples plus 3 healthy controls, which is enough to test a biological prediction: the chosen signature should shift toward the healthy-control range after ruxolitinib treatment if it really tracks follicular biology rather than memorising GSE80342. This is a directional consistency check, not a statistical power evaluation.
+
+```{r}
+#| label: external-trajectory-check
+#| fig-width: 6
+#| fig-height: 4
+
+# Refit on the full labelled baseline cohort (no held-out fold here as this is external evaluation on GSE58573, which was never used in supervised training).
+final_method <- "variance"
+final_top_n  <- 8
+
+final_ranking <- rankers[[final_method]](
+  response_gene_expr,
+  response_metadata |> mutate(class_weight = make_class_weights(response_group))
+)
+final_features <- head(final_ranking, final_top_n)
+
+# Training-derived z-scoring stats (GSE80342 labelled only).
+train_sub  <- response_gene_expr[final_features, , drop = FALSE]
+gene_means <- rowMeans(train_sub)
+gene_sds   <- apply(train_sub, 1, sd)
+
+# Build the gene-level matrix for GSE58573 the same way as the training data.
+gse58573_ids <- rux_metadata |>
+  filter(study == "GSE58573") |>
+  pull(sample_id)
+
+gse58573_probe_expr <- combined_expr[, gse58573_ids, drop = FALSE]
+gse58573_probe_expr <- gse58573_probe_expr[complete.cases(gse58573_probe_expr), , drop = FALSE]
+
+gse58573_gene_tbl <- gse58573_probe_expr |>
+  as.data.frame(check.names = FALSE) |>
+  rownames_to_column("probe_id") |>
+  inner_join(probe_gene_map, by = "probe_id") |>
+  group_by(gene_symbol) |>
+  summarise(across(all_of(gse58573_ids), ~ median(.x, na.rm = TRUE)),
+            .groups = "drop")
+
+gse58573_gene_expr <- gse58573_gene_tbl |>
+  select(all_of(gse58573_ids)) |> as.matrix()
+rownames(gse58573_gene_expr) <- gse58573_gene_tbl$gene_symbol
+
+# Signature score per GSE58573 sample, z-scored with training stats.
+present <- intersect(final_features, rownames(gse58573_gene_expr))
+gse58573_scaled <- (gse58573_gene_expr[present, , drop = FALSE] -
+                    gene_means[present]) / gene_sds[present]
+
+trajectory_df <- tibble(
+  sample_id = gse58573_ids,
+  signature_score = colMeans(gse58573_scaled)
+) |>
+  left_join(rux_metadata |> select(sample_id, patient_id, week, treatment_phase),
+            by = "sample_id")
+
+# Per-patient week 0 to week 12 change.
+paired_summary <- trajectory_df |>
+  filter(treatment_phase %in% c("Baseline AA", "Post-ruxolitinib AA")) |>
+  select(patient_id, week, signature_score) |>
+  pivot_wider(names_from = week, values_from = signature_score,
+              names_prefix = "week_") |>
+  mutate(delta = week_12 - week_0)
+
+paged_table(paired_summary)
+
+# Trajectory plot: AA patients over time vs healthy-control reference band.
+healthy_band <- trajectory_df |>
+  filter(treatment_phase == "Healthy control") |>
+  summarise(lo = min(signature_score), hi = max(signature_score))
+
+ggplot(trajectory_df |> filter(treatment_phase != "Healthy control"),
+       aes(x = week, y = signature_score, group = patient_id, colour = patient_id)) +
+  annotate("rect", xmin = -1, xmax = 13,
+           ymin = healthy_band$lo, ymax = healthy_band$hi,
+           alpha = 0.15, fill = "#2a9d85") +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 3) +
+  labs(
+    title = paste0("GSE58573 trajectory check  (", final_method, " top ", final_top_n, ")"),
+    subtitle = "Green band = healthy-control signature range",
+    x = "Weeks of ruxolitinib",
+    y = "Signature score"
+  ) +
+  theme_bw()
+```
